@@ -4,19 +4,48 @@ use anyhow::Result;
 
 use crate::activity::apply_hook_action;
 use crate::paths::{append_log, Paths};
-use crate::providers::{adapter, HookAction, Provider};
+use crate::providers::{
+    adapter, antigravity_hook_response, is_local_claude_desktop, HookAction, Provider,
+};
 use crate::status::{write_current, StatusSnapshot};
 
 /// Read one provider hook payload from `stdin` and update its independent
 /// activity file.
 ///
-/// Always returns `Ok(())` after logging so a monitoring failure never blocks
-/// the coding agent. Stdout stays empty because it is part of hook protocols.
-pub fn run(paths: &Paths, provider: Provider, mut stdin: impl Read) -> Result<()> {
+/// Monitoring failures are logged. Antigravity receives a neutral JSON reply.
+pub fn run(paths: &Paths, provider: Provider, stdin: impl Read) -> Result<()> {
+    let from_claude_desktop = provider != Provider::ClaudeCode
+        || is_local_claude_desktop(
+            std::env::var("CLAUDE_CODE_ENTRYPOINT").ok().as_deref(),
+            std::env::var("CLAUDE_CODE_REMOTE").ok().as_deref(),
+        );
+    handle_hook(
+        paths,
+        provider,
+        stdin,
+        std::io::stdout().lock(),
+        from_claude_desktop,
+    );
+    Ok(())
+}
+
+fn handle_hook(
+    paths: &Paths,
+    provider: Provider,
+    mut stdin: impl Read,
+    mut stdout: impl Write,
+    from_claude_desktop: bool,
+) {
     let mut raw = String::new();
     if let Err(err) = stdin.read_to_string(&mut raw) {
         append_log(paths, &format!("{provider} hook stdin read failed: {err}"));
-        return Ok(());
+        if provider == Provider::Antigravity {
+            let _ = stdout.write_all(antigravity_hook_response(None));
+        }
+        return;
+    }
+    if provider == Provider::ClaudeCode && !from_claude_desktop {
+        return;
     }
 
     // Cursor on Windows may prefix hook stdin with a UTF-8 BOM. Rust's
@@ -25,12 +54,23 @@ pub fn run(paths: &Paths, provider: Provider, mut stdin: impl Read) -> Result<()
     let trimmed = raw.trim_start_matches('\u{feff}').trim();
     if trimmed.is_empty() {
         append_log(paths, &format!("{provider} hook received empty stdin"));
-        return Ok(());
     }
 
-    let payload = match serde_json::from_str(trimmed) {
+    let parsed = serde_json::from_str::<serde_json::Value>(trimmed);
+    if provider == Provider::Antigravity {
+        let _ = stdout.write_all(antigravity_hook_response(parsed.as_ref().ok()));
+        let _ = stdout.flush();
+    }
+    if trimmed.is_empty() {
+        return;
+    }
+
+    let payload = match parsed {
         Ok(payload) => payload,
-        Err(err) => match salvage_hook_payload(trimmed) {
+        Err(err) => match matches!(provider, Provider::Codex | Provider::Cursor)
+            .then(|| salvage_hook_payload(trimmed))
+            .flatten()
+        {
             Some(payload) => {
                 append_log(
                     paths,
@@ -40,7 +80,7 @@ pub fn run(paths: &Paths, provider: Provider, mut stdin: impl Read) -> Result<()
             }
             None => {
                 append_log(paths, &format!("{provider} hook json parse failed: {err}"));
-                return Ok(());
+                return;
             }
         },
     };
@@ -52,7 +92,7 @@ pub fn run(paths: &Paths, provider: Provider, mut stdin: impl Read) -> Result<()
                 paths,
                 &format!("{provider} hook normalization failed: {err}"),
             );
-            return Ok(());
+            return;
         }
     };
 
@@ -61,7 +101,7 @@ pub fn run(paths: &Paths, provider: Provider, mut stdin: impl Read) -> Result<()
             paths,
             &format!("{provider} hook ignored event={event:?} reason={reason}"),
         );
-        return Ok(());
+        return;
     }
 
     let action_summary = format!("{action:?}");
@@ -89,9 +129,6 @@ pub fn run(paths: &Paths, provider: Provider, mut stdin: impl Read) -> Result<()
             &format!("{provider} hook activity write failed: {err}"),
         ),
     }
-
-    let _ = std::io::stdout().flush();
-    Ok(())
 }
 
 fn salvage_hook_payload(raw: &str) -> Option<serde_json::Value> {
@@ -191,6 +228,7 @@ mod tests {
         let paths = Paths {
             home: dir.path().to_path_buf(),
             codex_home: None,
+            claude_home: None,
         };
         (dir, paths)
     }
@@ -339,20 +377,146 @@ mod tests {
     }
 
     #[test]
+    fn claude_desktop_turn_tracks_approval_and_ignores_late_events() {
+        let (_dir, paths) = paths_in_tmp();
+        let state = || {
+            read_activities(&paths)
+                .unwrap()
+                .first()
+                .map(|activity| activity.state)
+        };
+        let send = |event, prompt, notification, from_desktop| {
+            let payload = serde_json::json!({
+                "hook_event_name": event,
+                "session_id": "claude-test",
+                "prompt_id": prompt,
+                "notification_type": notification,
+            });
+            let mut stdout = Vec::new();
+            handle_hook(
+                &paths,
+                Provider::ClaudeCode,
+                Cursor::new(payload.to_string()),
+                &mut stdout,
+                from_desktop,
+            );
+            assert!(stdout.is_empty());
+        };
+
+        send("UserPromptSubmit", "first", "", false);
+        assert_eq!(state(), None);
+        send("UserPromptSubmit", "first", "", true);
+        assert_eq!(state(), Some(LightState::Working));
+        send("PermissionRequest", "first", "", true);
+        assert_eq!(state(), Some(LightState::Waiting));
+        send("PostToolUseFailure", "first", "", true);
+        send("PostToolUse", "first", "", true);
+        send("PreToolUse", "first", "", true);
+        assert_eq!(state(), Some(LightState::Waiting));
+        send("PostToolBatch", "first", "", true);
+        assert_eq!(state(), Some(LightState::Working));
+        send("Notification", "first", "idle_prompt", true);
+        assert_eq!(state(), Some(LightState::Working));
+        send("Notification", "first", "permission_prompt", true);
+        assert_eq!(state(), Some(LightState::Waiting));
+        send("UserPromptSubmit", "second", "", true);
+        send("Stop", "first", "", true);
+        send("SessionEnd", "first", "", true);
+        send("PostToolBatch", "first", "", true);
+        send("Notification", "first", "permission_prompt", true);
+        assert_eq!(state(), Some(LightState::Working));
+        send("Stop", "second", "", true);
+        send("PostToolUse", "second", "", true);
+        assert_eq!(state(), Some(LightState::Done));
+        send("SessionEnd", "second", "", true);
+        send("PermissionRequest", "second", "", true);
+        assert_eq!(state(), None);
+
+        send("UserPromptSubmit", "third", "", true);
+        send("StopFailure", "third", "", true);
+        assert_eq!(state(), Some(LightState::Idle));
+        send("UserPromptSubmit", "fourth", "", true);
+        handle_hook(
+            &paths,
+            Provider::ClaudeCode,
+            Cursor::new(
+                r#"{"hook_event_name":"PostToolUseFailure","session_id":"claude-test","prompt_id":"fourth","is_interrupt":true}"#,
+            ),
+            Vec::new(),
+            true,
+        );
+        assert_eq!(state(), Some(LightState::Idle));
+    }
+
+    #[test]
+    fn antigravity_preserves_vendor_decisions_and_tracks_turn_lifecycle() {
+        let (_dir, paths) = paths_in_tmp();
+        let state = || {
+            read_activities(&paths)
+                .unwrap()
+                .first()
+                .map(|activity| activity.state)
+        };
+        let send = |event, fully_idle, reason, surface| {
+            let payload = serde_json::json!({
+                "hookEventName": event,
+                "conversationId": "agy-test",
+                "transcriptPath": format!(
+                    "C:\\Users\\Demo\\.gemini\\{surface}\\brain\\agy-test\\.system_generated\\logs\\transcript_full.jsonl"
+                ),
+                "fullyIdle": fully_idle,
+                "terminationReason": reason
+            });
+            let mut stdout = Vec::new();
+            handle_hook(
+                &paths,
+                Provider::Antigravity,
+                Cursor::new(payload.to_string()),
+                &mut stdout,
+                true,
+            );
+            serde_json::from_slice::<serde_json::Value>(&stdout).unwrap()
+        };
+
+        send("PreInvocation", None, "", "antigravity-cli");
+        assert_eq!(state(), None);
+        send("PreInvocation", None, "", "antigravity");
+        assert_eq!(state(), Some(LightState::Working));
+        assert_eq!(
+            send("PreToolUse", None, "", "antigravity")["decision"],
+            "allow"
+        );
+        assert_eq!(
+            send("Stop", Some(false), "NO_TOOL_CALL", "antigravity")["decision"],
+            "stop"
+        );
+        assert_eq!(state(), Some(LightState::Working));
+        send("Stop", Some(true), "NO_TOOL_CALL", "antigravity");
+        send("PostToolUse", None, "", "antigravity");
+        assert_eq!(state(), Some(LightState::Done));
+        send("PreInvocation", None, "", "antigravity");
+        send("Stop", Some(true), "ERROR", "antigravity");
+        assert_eq!(state(), Some(LightState::Idle));
+        send("PreInvocation", None, "", "antigravity");
+        send("Stop", Some(false), "USER_CANCELED", "antigravity");
+        assert_eq!(state(), None);
+    }
+
+    #[test]
     fn cursor_late_thought_does_not_revive_stopped_conversation() {
         let (_dir, paths) = paths_in_tmp();
         run(
             &paths,
             Provider::Cursor,
-            Cursor::new(
-                r#"{"hook_event_name":"beforeSubmitPrompt","conversation_id":"chat-a"}"#,
-            ),
+            Cursor::new(r#"{"hook_event_name":"beforeSubmitPrompt","conversation_id":"chat-a"}"#),
         )
         .unwrap();
         run(
             &paths,
             Provider::Cursor,
-            Cursor::new(r#"{"hook_event_name":"stop","conversation_id":"chat-a","status":"completed"}"#),
+            Cursor::new(
+                r#"{"hook_event_name":"stop","conversation_id":"chat-a","status":"completed"}"#,
+            ),
         )
         .unwrap();
         run(
@@ -379,9 +543,7 @@ mod tests {
         run(
             &paths,
             Provider::Cursor,
-            Cursor::new(
-                r#"{"hook_event_name":"beforeSubmitPrompt","conversation_id":"chat-a"}"#,
-            ),
+            Cursor::new(r#"{"hook_event_name":"beforeSubmitPrompt","conversation_id":"chat-a"}"#),
         )
         .unwrap();
         run(
@@ -393,9 +555,7 @@ mod tests {
         run(
             &paths,
             Provider::Cursor,
-            Cursor::new(
-                r#"{"hook_event_name":"afterAgentThought","conversation_id":"chat-a"}"#,
-            ),
+            Cursor::new(r#"{"hook_event_name":"afterAgentThought","conversation_id":"chat-a"}"#),
         )
         .unwrap();
         assert!(read_activities(&paths).unwrap().is_empty());
@@ -421,9 +581,7 @@ mod tests {
         run(
             &paths,
             Provider::Cursor,
-            Cursor::new(
-                r#"{"hook_event_name":"beforeSubmitPrompt","conversation_id":"chat-a"}"#,
-            ),
+            Cursor::new(r#"{"hook_event_name":"beforeSubmitPrompt","conversation_id":"chat-a"}"#),
         )
         .unwrap();
         run(
@@ -454,9 +612,7 @@ mod tests {
         run(
             &paths,
             Provider::Cursor,
-            Cursor::new(
-                r#"{"hook_event_name":"beforeSubmitPrompt","conversation_id":"chat-a"}"#,
-            ),
+            Cursor::new(r#"{"hook_event_name":"beforeSubmitPrompt","conversation_id":"chat-a"}"#),
         )
         .unwrap();
         run(

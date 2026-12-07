@@ -1,10 +1,11 @@
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 #[cfg(target_os = "macos")]
 use std::process::Command;
 
 use anyhow::{bail, Context, Result};
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 
 use crate::providers::Provider;
 
@@ -87,18 +88,24 @@ pub fn current_executable() -> Result<PathBuf> {
 }
 
 pub fn hook_command_for(binary: &Path, provider: Provider) -> String {
-    let mut display = binary.display().to_string();
-    if let Some(stripped) = display
-        .strip_prefix(r"\\?\")
-        .or_else(|| display.strip_prefix(r"//?/"))
-    {
-        display = stripped.to_string();
-    }
+    let display = hook_executable(binary);
     if display.contains(' ') {
         format!("\"{display}\" hook --provider {}", provider.as_str())
     } else {
         format!("{display} hook --provider {}", provider.as_str())
     }
+}
+
+fn hook_executable(binary: &Path) -> String {
+    let display = binary.to_string_lossy();
+    if let Some(unc) = display.strip_prefix(r"\\?\UNC\") {
+        return format!(r"\\{unc}");
+    }
+    display
+        .strip_prefix(r"\\?\")
+        .or_else(|| display.strip_prefix(r"//?/"))
+        .unwrap_or(&display)
+        .to_owned()
 }
 
 const CURSOR_HOOK_TIMEOUT_SECS: u64 = 8;
@@ -142,18 +149,15 @@ pub fn merge_codex_hooks(hooks_file: &Path, command: &str) -> Result<()> {
         .context("hooks.json missing hooks object")?;
 
     for event in Provider::Codex.hook_events() {
-        let entry = hook_entry(command);
         let list = hooks
             .entry((*event).to_string())
-            .or_insert_with(|| json!([]));
-        if !list.is_array() {
-            *list = json!([]);
-        }
-        let arr = list.as_array_mut().unwrap();
-        if group_has_our_hook(arr) {
-            replace_our_command(arr, command);
+            .or_insert_with(|| json!([]))
+            .as_array_mut()
+            .with_context(|| format!("{event} must be an array"))?;
+        if group_has_our_hook(list) {
+            replace_our_command(list, command);
         } else {
-            arr.push(entry);
+            list.push(hook_entry(command));
         }
     }
 
@@ -193,13 +197,11 @@ pub fn merge_cursor_hooks(hooks_file: &Path, command: &str) -> Result<()> {
         .context("Cursor hooks.json missing hooks object")?;
 
     for event in Provider::Cursor.hook_events() {
-        let list = hooks
+        let entries = hooks
             .entry((*event).to_string())
-            .or_insert_with(|| json!([]));
-        if !list.is_array() {
-            *list = json!([]);
-        }
-        let entries = list.as_array_mut().unwrap();
+            .or_insert_with(|| json!([]))
+            .as_array_mut()
+            .with_context(|| format!("{event} must be an array"))?;
         upsert_our_cursor_hook(entries, command);
     }
 
@@ -235,11 +237,253 @@ fn upsert_our_cursor_hook(entries: &mut Vec<Value>, command: &str) {
 
 pub fn install_provider_hooks(paths: &crate::paths::Paths, binary: &Path) -> Result<()> {
     fs::create_dir_all(paths.activities_dir())?;
-    let codex_command = hook_command_for(binary, Provider::Codex);
-    merge_codex_hooks(&paths.hooks_file(), &codex_command)?;
-    let cursor_command = hook_command_for(binary, Provider::Cursor);
-    merge_cursor_hooks(&paths.cursor_hooks_file(), &cursor_command)?;
+    let _lock = lock_hook_configuration(paths)?;
+    let binary = fs::canonicalize(binary).unwrap_or(std::path::absolute(binary)?);
+    provider_hook_results([
+        (
+            paths.hooks_file(),
+            merge_codex_hooks(
+                &paths.hooks_file(),
+                &hook_command_for(&binary, Provider::Codex),
+            ),
+        ),
+        (
+            paths.cursor_hooks_file(),
+            merge_cursor_hooks(
+                &paths.cursor_hooks_file(),
+                &hook_command_for(&binary, Provider::Cursor),
+            ),
+        ),
+        (
+            paths.antigravity_hooks_file(),
+            merge_antigravity_hooks(&paths.antigravity_hooks_file(), &binary),
+        ),
+        (
+            paths.claude_settings_file(),
+            merge_claude_hooks(&paths.claude_settings_file(), &binary),
+        ),
+    ])
+}
+
+const ANTIGRAVITY_HOOK_NAME: &str = "harbor-light";
+const CLAUDE_HOOK_ARGS: [&str; 3] = ["hook", "--provider", "claude-code"];
+const CLAUDE_HOOK_STATUS: &str = "Updating Harbor Light";
+
+fn antigravity_handler(binary: &Path) -> Value {
+    let binary = hook_executable(binary);
+    #[cfg(not(target_os = "windows"))]
+    let binary = format!("'{}'", binary.replace('\'', "'\\''"));
+    #[cfg(target_os = "windows")]
+    let binary = format!("\"{binary}\"");
+    json!({
+        "type": "command",
+        "command": format!("{binary} hook --provider antigravity"),
+        "timeout": 3
+    })
+}
+
+fn is_antigravity_handler(handler: &Value) -> bool {
+    handler
+        .get("command")
+        .and_then(Value::as_str)
+        .is_some_and(|command| command.trim_end().ends_with(" hook --provider antigravity"))
+}
+
+fn is_claude_handler(handler: &Value) -> bool {
+    let Some(args) = handler.get("args").and_then(Value::as_array) else {
+        return false;
+    };
+    if !args
+        .iter()
+        .map(Value::as_str)
+        .eq(CLAUDE_HOOK_ARGS.map(Some))
+    {
+        return false;
+    }
+    if handler.get("statusMessage").and_then(Value::as_str) == Some(CLAUDE_HOOK_STATUS) {
+        return true;
+    }
+    // Recognize hooks installed by versions before the status message was added.
+    handler
+        .get("command")
+        .and_then(Value::as_str)
+        .and_then(|command| command.rsplit(['/', '\\']).next())
+        .is_some_and(|name| {
+            ["harbor-light", "harbor-light.exe", "HarborLight.exe"]
+                .iter()
+                .any(|binary| name.eq_ignore_ascii_case(binary))
+        })
+        && handler["onFailure"] == "continue"
+        && handler["timeout"] == 3
+}
+
+fn merge_antigravity_hooks(path: &Path, binary: &Path) -> Result<()> {
+    edit_hook_object(path, ANTIGRAVITY_HOOK_NAME, true, |events| {
+        for event in Provider::Antigravity.hook_events() {
+            let handler = antigravity_handler(binary);
+            let entry = if matches!(*event, "PreToolUse" | "PostToolUse") {
+                json!({ "hooks": [handler] })
+            } else {
+                handler
+            };
+            replace_handler(events, event, is_antigravity_handler, entry)?;
+        }
+        Ok(())
+    })
+}
+
+fn merge_claude_hooks(path: &Path, binary: &Path) -> Result<()> {
+    let handler = json!({
+        "type": "command",
+        "command": hook_executable(binary),
+        "args": CLAUDE_HOOK_ARGS,
+        "timeout": 3,
+        "onFailure": "continue",
+        "statusMessage": CLAUDE_HOOK_STATUS
+    });
+    edit_hook_object(path, "hooks", true, |events| {
+        for event in Provider::ClaudeCode.hook_events() {
+            let mut group = json!({ "hooks": [handler] });
+            if *event == "Notification" {
+                group["matcher"] = json!("permission_prompt");
+            }
+            replace_handler(events, event, is_claude_handler, group)?;
+        }
+        Ok(())
+    })
+}
+
+fn replace_handler(
+    events: &mut Map<String, Value>,
+    event: &str,
+    is_owned: fn(&Value) -> bool,
+    entry: Value,
+) -> Result<()> {
+    let groups = events
+        .entry(event)
+        .or_insert_with(|| json!([]))
+        .as_array_mut()
+        .with_context(|| format!("{event} must be an array"))?;
+    remove_handlers(groups, is_owned);
+    groups.push(entry);
     Ok(())
+}
+
+fn remove_handlers(groups: &mut Vec<Value>, is_owned: fn(&Value) -> bool) {
+    groups.retain_mut(|group| {
+        if is_owned(group) {
+            return false;
+        }
+        let Some(handlers) = group.get_mut("hooks").and_then(Value::as_array_mut) else {
+            return true;
+        };
+        let previous = handlers.len();
+        handlers.retain(|handler| !is_owned(handler));
+        !handlers.is_empty() || previous == 0
+    });
+}
+
+fn remove_vendor_hooks(
+    path: &Path,
+    key: &str,
+    provider: Provider,
+    is_owned: fn(&Value) -> bool,
+) -> Result<()> {
+    edit_hook_object(path, key, false, |events| {
+        for event in provider.hook_events() {
+            let Some(groups) = events.get_mut(*event).and_then(Value::as_array_mut) else {
+                continue;
+            };
+            let previous = groups.len();
+            remove_handlers(groups, is_owned);
+            if groups.is_empty() && previous != 0 {
+                events.remove(*event);
+            }
+        }
+        Ok(())
+    })
+}
+
+fn edit_hook_object(
+    path: &Path,
+    key: &str,
+    install: bool,
+    edit: impl FnOnce(&mut Map<String, Value>) -> Result<()>,
+) -> Result<()> {
+    let raw = match fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(err) => return Err(err).with_context(|| format!("read {}", path.display())),
+    };
+    let raw = raw.trim_start_matches('\u{feff}').trim();
+    let mut root: Value = if raw.is_empty() {
+        json!({})
+    } else {
+        serde_json::from_str(raw).with_context(|| format!("parse {}", path.display()))?
+    };
+    let previous = root.clone();
+    let root_object = root
+        .as_object_mut()
+        .context("settings root must be an object")?;
+    if install {
+        root_object.entry(key).or_insert_with(|| json!({}));
+    }
+    let Some(group) = root_object.get_mut(key) else {
+        return Ok(());
+    };
+    let group = group
+        .as_object_mut()
+        .with_context(|| format!("{key} must be an object"))?;
+    edit(group)?;
+    if !install && group.is_empty() && previous.get(key).is_some_and(|old| old != &json!({})) {
+        root_object.remove(key);
+    }
+    if root != previous {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let target = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        atomic_write(&target, &serde_json::to_vec_pretty(&root)?)?;
+    }
+    Ok(())
+}
+
+fn lock_hook_configuration(paths: &crate::paths::Paths) -> Result<fs::File> {
+    fs::create_dir_all(paths.light_dir())?;
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(paths.light_dir().join("hooks.lock"))?;
+    file.lock()?;
+    Ok(file)
+}
+
+fn provider_hook_results(results: [(PathBuf, Result<()>); 4]) -> Result<()> {
+    let errors: Vec<_> = results
+        .into_iter()
+        .filter_map(|(path, result)| {
+            result
+                .err()
+                .map(|err| format!("{}: {err:#}", path.display()))
+        })
+        .collect();
+    if errors.is_empty() {
+        return Ok(());
+    }
+    bail!("Hook 配置失败：{}", errors.join("\n"))
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn report_hook_result(paths: &crate::paths::Paths, result: Result<()>) -> bool {
+    let Err(err) = result else {
+        return true;
+    };
+    let message = format!("{err:#}");
+    crate::paths::append_log(paths, &message);
+    eprintln!("{message}");
+    false
 }
 
 fn hook_entry(command: &str) -> Value {
@@ -376,9 +620,35 @@ pub fn remove_our_cursor_hooks(hooks_file: &Path) -> Result<bool> {
 }
 
 pub fn remove_all_provider_hooks(paths: &crate::paths::Paths) -> Result<()> {
-    let _ = remove_our_codex_hooks(&paths.hooks_file())?;
-    let _ = remove_our_cursor_hooks(&paths.cursor_hooks_file())?;
-    Ok(())
+    let _lock = lock_hook_configuration(paths)?;
+    provider_hook_results([
+        (
+            paths.hooks_file(),
+            remove_our_codex_hooks(&paths.hooks_file()).map(drop),
+        ),
+        (
+            paths.cursor_hooks_file(),
+            remove_our_cursor_hooks(&paths.cursor_hooks_file()).map(drop),
+        ),
+        (
+            paths.antigravity_hooks_file(),
+            remove_vendor_hooks(
+                &paths.antigravity_hooks_file(),
+                ANTIGRAVITY_HOOK_NAME,
+                Provider::Antigravity,
+                is_antigravity_handler,
+            ),
+        ),
+        (
+            paths.claude_settings_file(),
+            remove_vendor_hooks(
+                &paths.claude_settings_file(),
+                "hooks",
+                Provider::ClaudeCode,
+                is_claude_handler,
+            ),
+        ),
+    ])
 }
 
 #[cfg(target_os = "macos")]
@@ -544,10 +814,30 @@ fn user_id() -> Result<u32> {
 }
 
 fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
-    let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, bytes)?;
-    fs::rename(&tmp, path)?;
-    Ok(())
+    let stamp = chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default();
+    let tmp = path.with_extension(format!("tmp-{}-{stamp}", std::process::id()));
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&tmp)?;
+    let result = (|| {
+        file.write_all(bytes)?;
+        if let Ok(metadata) = fs::metadata(path) {
+            file.set_permissions(metadata.permissions())?;
+        }
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp, path)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
 }
 
 #[cfg(target_os = "macos")]
@@ -574,7 +864,7 @@ pub fn install(
         }
         assemble_app_bundle(&dest, &src)?
     };
-    install_provider_hooks(paths, &app_bin)?;
+    let hooks_configured = report_hook_result(paths, install_provider_hooks(paths, &app_bin));
     write_launch_agent(&paths.launch_agent_plist(), &app_bin)?;
     let legacy_plist = paths.launch_agents_dir().join("com.codexlight.app.plist");
     if legacy_plist.exists() {
@@ -586,13 +876,15 @@ pub fn install(
     append_log(
         paths,
         &format!(
-            "installed app={} providers=codex,cursor launchagent={} skip_bundle={skip_bundle}",
+            "installed app={} hooks_configured={hooks_configured} launchagent={} skip_bundle={skip_bundle}",
             dest.display(),
             paths.launch_agent_plist().display()
         ),
     );
     println!("已安装 {}", dest.display());
-    println!("已配置 Codex 和 Cursor 用户级 Hooks。");
+    if hooks_configured {
+        println!("已配置 Codex、Cursor、Antigravity 和 Claude Code 用户级 Hooks。");
+    }
     println!("首次在 Codex 里触发 Hook 时，请在弹窗或 /hooks 中允许信任。");
     Ok(dest)
 }
@@ -649,17 +941,25 @@ pub fn uninstall(paths: &Paths, dest: Option<PathBuf>) -> Result<()> {
     if legacy_plist.exists() {
         fs::remove_file(&legacy_plist).ok();
     }
-    let _ = remove_all_provider_hooks(paths);
+    let hooks_removed = report_hook_result(paths, remove_all_provider_hooks(paths));
     let dest = dest.unwrap_or_else(default_app_destination);
     let remove_app = dest.exists().then(|| fs::remove_dir_all(&dest));
     let _ = fs::remove_file(paths.status_file());
-    let _ = fs::remove_file(paths.log_file());
+    if hooks_removed {
+        let _ = fs::remove_file(paths.log_file());
+    }
     let _ = fs::remove_file(paths.home.join(".codex-status-light.log"));
     let _ = crate::activity::clear_all_activities(paths);
     let _ = fs::remove_dir_all(paths.light_dir());
     let _ = fs::remove_dir_all(paths.home.join(".codex-light"));
     if let Some(result) = remove_app {
         result.with_context(|| format!("无法删除 {}，请使用管理员权限重试", dest.display()))?;
+    }
+    if !hooks_removed {
+        bail!(
+            "Harbor Light 已移除，部分 Hooks 清理失败，请查看 {}",
+            paths.log_file().display()
+        );
     }
     println!("已卸载 Harbor Light。");
     Ok(())
@@ -669,6 +969,107 @@ pub fn uninstall(paths: &Paths, dest: Option<PathBuf>) -> Result<()> {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn desktop_hook_install_is_idempotent_and_uninstall_preserves_other_settings() {
+        let dir = tempdir().unwrap();
+        let paths = crate::paths::Paths {
+            home: dir.path().to_path_buf(),
+            codex_home: None,
+            claude_home: None,
+        };
+        let antigravity_file = paths.antigravity_hooks_file();
+        let claude_file = paths.claude_settings_file();
+        let antigravity_before = json!({
+            "custom": {"PreInvocation": [{"hooks": [{"command": "my-script"}]}]}
+        });
+        let claude_before = json!({
+            "permissions": {"ask": ["Bash(pwd)"]},
+            "hooks": {
+                "Notification": [{"matcher": "idle_prompt", "hooks": [{"command": "notify"}]}],
+                "UserPromptSubmit": [{"hooks": [{
+                    "type": "command",
+                    "command": "/usr/local/bin/other-bridge",
+                    "args": CLAUDE_HOOK_ARGS,
+                    "timeout": 3,
+                    "onFailure": "continue"
+                }]}]
+            }
+        });
+        for (path, root) in [
+            (&antigravity_file, &antigravity_before),
+            (&claude_file, &claude_before),
+        ] {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, root.to_string()).unwrap();
+        }
+        let binary = dir.path().join("Harbor Light/Binary.exe");
+        install_provider_hooks(&paths, &binary).unwrap();
+        let read = |file: &Path| serde_json::from_slice::<Value>(&fs::read(file).unwrap()).unwrap();
+        let antigravity = read(&antigravity_file);
+        let claude = read(&claude_file);
+        install_provider_hooks(&paths, &binary).unwrap();
+        assert_eq!(read(&antigravity_file), antigravity);
+        assert_eq!(read(&claude_file), claude);
+        assert_eq!(antigravity["custom"], antigravity_before["custom"]);
+        assert!(antigravity["harbor-light"]["Stop"][0]["command"]
+            .as_str()
+            .unwrap()
+            .ends_with(" hook --provider antigravity"));
+        assert!(antigravity["harbor-light"]["PreToolUse"][0]["hooks"][0]["command"].is_string());
+        assert_eq!(
+            claude["hooks"]["Notification"][1]["matcher"],
+            "permission_prompt"
+        );
+        assert_eq!(
+            claude["hooks"]["Stop"][0]["hooks"][0]["args"],
+            json!(CLAUDE_HOOK_ARGS)
+        );
+        assert_eq!(
+            claude["hooks"]["Stop"][0]["hooks"][0]["command"],
+            hook_executable(&binary)
+        );
+        remove_all_provider_hooks(&paths).unwrap();
+        remove_all_provider_hooks(&paths).unwrap();
+        assert_eq!(read(&antigravity_file), antigravity_before);
+        assert_eq!(read(&claude_file), claude_before);
+    }
+
+    #[test]
+    fn broken_configuration_is_reported_and_other_providers_are_processed() {
+        let dir = tempdir().unwrap();
+        let paths = crate::paths::Paths {
+            home: dir.path().to_path_buf(),
+            codex_home: None,
+            claude_home: None,
+        };
+        let path = paths.claude_settings_file();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let invalid = r#"{"hooks":{"Stop":"unexpected"}}"#;
+        fs::write(&path, invalid).unwrap();
+        let err = install_provider_hooks(&paths, &dir.path().join("harbor-light")).unwrap_err();
+        assert!(err.to_string().contains(&path.display().to_string()));
+        assert_eq!(fs::read_to_string(&path).unwrap(), invalid);
+        assert!(paths.antigravity_hooks_file().is_file());
+        fs::write(&path, "{").unwrap();
+        remove_all_provider_hooks(&paths).unwrap_err();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "{");
+        assert_eq!(
+            fs::read_to_string(paths.antigravity_hooks_file()).unwrap(),
+            "{}"
+        );
+    }
+
+    #[test]
+    fn claude_command_uses_separate_args_for_windows_paths_with_spaces() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("settings.json");
+        merge_claude_hooks(&file, Path::new(r"\\?\C:\A Folder\HarborLight.exe")).unwrap();
+        let root: Value = serde_json::from_slice(&fs::read(file).unwrap()).unwrap();
+        let handler = &root["hooks"]["PermissionRequest"][0]["hooks"][0];
+        assert_eq!(handler["command"], r"C:\A Folder\HarborLight.exe");
+        assert_eq!(handler["args"], json!(CLAUDE_HOOK_ARGS));
+    }
 
     #[test]
     fn merge_preserves_existing_hooks() {
@@ -883,8 +1284,8 @@ mod tests {
         assert!(!serde_json::to_string(&root)
             .unwrap()
             .contains("HarborLight-bom-fix.exe"));
-        assert!(stop.iter().any(|entry| {
-            entry.get("command").and_then(Value::as_str) == Some("echo keep")
-        }));
+        assert!(stop
+            .iter()
+            .any(|entry| { entry.get("command").and_then(Value::as_str) == Some("echo keep") }));
     }
 }

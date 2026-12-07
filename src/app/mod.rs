@@ -22,7 +22,7 @@ use objc2_foundation::{
 };
 
 use crate::activity::{
-    read_activities, remove_provider_activities, resolve_display_state, ProviderResets,
+    read_display_activities, remove_provider_activities, resolve_display_state, ProviderResets,
 };
 use crate::paths::{append_log, Paths};
 use crate::providers::Provider;
@@ -159,7 +159,7 @@ define_class!(
             let paths = Paths::current();
             if let Ok(exe) = crate::install::current_executable() {
                 match crate::install::install_provider_hooks(&paths, &exe) {
-                    Ok(()) => append_log(&paths, "reinstalled Codex and Cursor hooks"),
+                    Ok(()) => append_log(&paths, "reinstalled provider hooks"),
                     Err(err) => append_log(&paths, &format!("reinstall hooks failed: {err:#}")),
                 }
             }
@@ -227,17 +227,13 @@ impl Delegate {
 
         let paths = Paths::current();
         let hook = read_current(&paths).ok().flatten();
-        let activities = read_activities(&paths).unwrap_or_else(|err| {
+        let resets = self.ivars().provider_resets.borrow();
+        let activities = read_display_activities(&paths, &resets).unwrap_or_else(|err| {
             append_log(&paths, &format!("read activities failed: {err:#}"));
             Vec::new()
         });
         let sessions = scan_sessions(&paths.sessions_dir());
-        let next = resolve_display_state(
-            hook.as_ref(),
-            &activities,
-            &sessions,
-            &self.ivars().provider_resets.borrow(),
-        );
+        let next = resolve_display_state(hook.as_ref(), &activities, &sessions, &resets);
         let prev = DisplayState::from_u8(self.ivars().displayed.get());
         if next == prev && !dirty {
             return;

@@ -69,7 +69,7 @@ jobs:
           body: |
             ## Windows 安装包
 
-            推荐下载 `HarborLight-*-windows-*-setup.exe`，双击即可安装。安装器以当前用户权限写入 `%LOCALAPPDATA%\HarborLight`，会合并 Codex / Cursor 用户级 Hooks，并配置登录自启动，不需要管理员权限。
+            推荐下载 `HarborLight-*-windows-*-setup.exe`，双击即可安装。安装器以当前用户权限写入 `%LOCALAPPDATA%\HarborLight`，为 Codex、Cursor、Antigravity 和 Claude Code 合并用户级 Hooks，并配置登录自启动。
 
             | 文件 | 用途 |
             | --- | --- |

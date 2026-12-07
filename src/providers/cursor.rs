@@ -116,6 +116,7 @@ impl HookProvider for CursorProvider {
             return Ok(HookAction::RemoveConversation {
                 provider: self.provider(),
                 conversation_id,
+                generation_id: None,
                 event,
             });
         }

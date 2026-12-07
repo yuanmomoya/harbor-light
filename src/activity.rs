@@ -54,6 +54,10 @@ pub fn apply_hook_action(paths: &Paths, action: HookAction) -> Result<Option<Act
             write_activity(paths, &snapshot)?;
             Ok(Some(snapshot))
         }
+        HookAction::UpdateActive {
+            activity,
+            preserve_waiting,
+        } => update_active_turn(paths, activity, preserve_waiting),
         HookAction::Touch {
             provider,
             activity_id,
@@ -88,9 +92,10 @@ pub fn apply_hook_action(paths: &Paths, action: HookAction) -> Result<Option<Act
         HookAction::RemoveConversation {
             provider,
             conversation_id,
+            generation_id,
             ..
         } => {
-            remove_conversation(paths, provider, &conversation_id)?;
+            remove_conversation(paths, provider, &conversation_id, generation_id.as_deref())?;
             Ok(None)
         }
         HookAction::Ignore { .. } => Ok(None),
@@ -98,6 +103,7 @@ pub fn apply_hook_action(paths: &Paths, action: HookAction) -> Result<Option<Act
 }
 
 pub fn write_activity(paths: &Paths, snapshot: &ActivitySnapshot) -> Result<()> {
+    let _lock = lock_provider_activities(paths, snapshot.provider)?;
     let path = activity_path(paths, snapshot.provider, &snapshot.activity_id);
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
@@ -107,7 +113,7 @@ pub fn write_activity(paths: &Paths, snapshot: &ActivitySnapshot) -> Result<()> 
         if merged.conversation_id.is_none() {
             merged.conversation_id = existing.conversation_id;
         }
-        if merged.generation_id.is_none() {
+        if merged.generation_id.is_none() && merged.provider != Provider::ClaudeCode {
             merged.generation_id = existing.generation_id;
         }
         if merged.workspace_roots.is_empty() {
@@ -115,6 +121,62 @@ pub fn write_activity(paths: &Paths, snapshot: &ActivitySnapshot) -> Result<()> 
         }
     }
     atomic_write_json(&path, &merged)
+}
+
+fn update_active_turn(
+    paths: &Paths,
+    activity: NormalizedActivity,
+    preserve_waiting: bool,
+) -> Result<Option<ActivitySnapshot>> {
+    let _lock = lock_provider_activities(paths, activity.provider)?;
+    let path = activity_path(paths, activity.provider, &activity.activity_id);
+    let Some(mut snapshot) = read_activity(&path)? else {
+        return Ok(None);
+    };
+    if !matches!(snapshot.state, LightState::Working | LightState::Waiting) {
+        return Ok(None);
+    }
+    if different_generation(&snapshot, activity.generation_id.as_deref()) {
+        return Ok(None);
+    }
+    if activity.generation_id.is_some() {
+        snapshot.generation_id = activity.generation_id;
+    }
+    if !activity.workspace_roots.is_empty() {
+        snapshot.workspace_roots = activity.workspace_roots;
+    }
+    if !preserve_waiting || snapshot.state != LightState::Waiting {
+        snapshot.state = activity.state;
+    }
+    snapshot.event = activity.event;
+    snapshot.updated_at = Utc::now();
+    atomic_write_json(&path, &snapshot)?;
+    Ok(Some(snapshot))
+}
+
+fn different_generation(snapshot: &ActivitySnapshot, incoming: Option<&str>) -> bool {
+    snapshot
+        .generation_id
+        .as_deref()
+        .zip(incoming)
+        .is_some_and(|(current, incoming)| current != incoming)
+}
+
+// Serialize new providers' read-modify-write operations across hook processes.
+fn lock_provider_activities(paths: &Paths, provider: Provider) -> Result<Option<fs::File>> {
+    if !matches!(provider, Provider::Antigravity | Provider::ClaudeCode) {
+        return Ok(None);
+    }
+    let dir = paths.activities_dir();
+    fs::create_dir_all(&dir)?;
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join(format!("{provider}.lock")))?;
+    file.lock()?;
+    Ok(Some(file))
 }
 
 fn touch_activity(
@@ -169,11 +231,21 @@ pub fn read_activities(paths: &Paths) -> Result<Vec<ActivitySnapshot>> {
     Ok(activities)
 }
 
+pub fn read_display_activities(
+    paths: &Paths,
+    resets: &ProviderResets,
+) -> Result<Vec<ActivitySnapshot>> {
+    let mut activities = read_activities(paths)?;
+    crate::antigravity_status::apply_approvals(paths, &mut activities, resets);
+    Ok(activities)
+}
+
 fn read_activity(path: &Path) -> Result<Option<ActivitySnapshot>> {
-    if !path.exists() {
-        return Ok(None);
-    }
-    let raw = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+    let raw = match fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err).with_context(|| format!("read {}", path.display())),
+    };
     if raw.trim().is_empty() {
         return Ok(None);
     }
@@ -182,11 +254,13 @@ fn read_activity(path: &Path) -> Result<Option<ActivitySnapshot>> {
     Ok(Some(snapshot))
 }
 
-pub fn remove_conversation(
+fn remove_conversation(
     paths: &Paths,
     provider: Provider,
     conversation_id: &str,
+    generation_id: Option<&str>,
 ) -> Result<usize> {
+    let _lock = lock_provider_activities(paths, provider)?;
     let dir = paths.provider_activities_dir(provider);
     let Ok(entries) = fs::read_dir(&dir) else {
         return Ok(0);
@@ -194,11 +268,15 @@ pub fn remove_conversation(
     let mut removed = 0;
     for entry in entries.flatten() {
         let path = entry.path();
+        if path.extension().and_then(|value| value.to_str()) != Some("json") {
+            continue;
+        }
         let Some(snapshot) = read_activity(&path)? else {
             continue;
         };
-        if snapshot.conversation_id.as_deref() == Some(conversation_id)
-            || snapshot.activity_id == conversation_id
+        if (snapshot.conversation_id.as_deref() == Some(conversation_id)
+            || snapshot.activity_id == conversation_id)
+            && !different_generation(&snapshot, generation_id)
         {
             fs::remove_file(&path).with_context(|| format!("remove {}", path.display()))?;
             removed += 1;
@@ -209,6 +287,10 @@ pub fn remove_conversation(
 
 pub fn remove_provider_activities(paths: &Paths, provider: Provider) -> Result<usize> {
     let dir = paths.provider_activities_dir(provider);
+    if !dir.exists() {
+        return Ok(0);
+    }
+    let _lock = lock_provider_activities(paths, provider)?;
     let Ok(entries) = fs::read_dir(&dir) else {
         return Ok(0);
     };
@@ -380,6 +462,7 @@ mod tests {
         let paths = Paths {
             home: dir.path().to_path_buf(),
             codex_home: None,
+            claude_home: None,
         };
         (dir, paths)
     }
@@ -524,7 +607,7 @@ mod tests {
         .unwrap();
 
         assert_eq!(
-            remove_conversation(&paths, Provider::Cursor, "same").unwrap(),
+            remove_conversation(&paths, Provider::Cursor, "same", None).unwrap(),
             1
         );
         let loaded = read_activities(&paths).unwrap();

@@ -7,17 +7,17 @@
 <p align="center"><strong>给 Coding Agent 装上一盏状态灯。</strong></p>
 
 <p align="center">
-  不用反复切回 Codex 或 Cursor，也能一眼看出 Agent 正在工作、等待确认，还是已经完成。
+  不用反复切回编程工具，也能一眼看出 Agent 正在工作、等待确认，还是已经完成。
 </p>
 
-Harbor Light 把 **Codex** 和 **Cursor** 的实时状态变成可跨屏拖动的红黄绿悬浮窗。它按软件、项目和对话分别记账，多个任务可以同时亮灯，不会互相覆盖。当前版本为 **0.1.0**，支持 macOS 12+ 与 Windows 10/11（x64 / ARM64）；核心用 Rust 写成，不依赖 Python 或 Swift 运行时。
+Harbor Light 把 **Codex、Cursor、Antigravity App 和 Claude Code 桌面版**的实时状态变成可跨屏拖动的红黄绿悬浮窗。它按软件、项目和对话分别记账，多个任务可以同时亮灯，不会互相覆盖。当前版本为 **0.1.0**，支持 macOS 12+ 与 Windows 10/11（x64 / ARM64）；核心用 Rust 写成，不依赖 Python 或 Swift 运行时。
 
 ## 特性
 
 - **一眼识别状态**：黄灯工作、红灯等待、绿灯完成，不用切窗口确认进度。
-- **多任务状态聚合**：同时监控 Codex、Cursor 的多个项目和对话；一个任务完成不会盖住另一个仍在跑的任务。
+- **多任务状态聚合**：同时监控多个编程工具的项目和对话，一个任务完成不会盖住另一个仍在跑的任务。
 - **轻量原生悬浮窗**：始终置顶、不抢焦点，可跨屏拖动并记住位置。
-- **一次安装即可使用**：自动合并用户级 Codex / Cursor Hooks，并配置登录自启动。
+- **一次安装即可使用**：自动合并四款工具的用户级 Hooks，并配置登录自启动。
 - **macOS 与 Windows 原生支持**：Intel / Apple Silicon，以及 Windows x64 / ARM64。
 
 ___
@@ -41,10 +41,9 @@ ___
 ## 一、工作原理
 
 ```text
-Codex Hooks ─┐
-             ├→ Provider 适配器 → ~/.harbor-light/activities/<provider>/*.json ─┐
-Cursor Hooks ┘                                                                  ├→ 状态聚合 → 红绿灯悬浮窗
-Codex rollout JSONL（兜底）──────────────────────────────────────────────────────┘
+各工具 Hooks → Provider 适配器 → ~/.harbor-light/activities/<provider>/*.json ─┐
+Antigravity 本地审批状态 ──────────────────────────────────────────────────────┼→ 状态聚合 → 红绿灯悬浮窗
+Codex rollout JSONL（兜底）───────────────────────────────────────────────────┘
 ```
 
 每个软件、每个对话都有独立活动文件。聚合规则：
@@ -59,7 +58,7 @@ Codex rollout JSONL（兜底）────────────────�
 
 只要仍有 Waiting 或 Working，已完成的绿灯就不参与组合。同一 Codex 会话可能同时出现在 Hook、旧状态文件 `~/.codex-status.json` 和 rollout JSONL 中，聚合前会按 Provider + 会话 ID 去重：**Hook 优先**，因此同一审批会话的 rollout `working` 兜底不会错误点亮黄灯。
 
-App 在 macOS 用 FSEvents 监听活动文件和 Codex sessions，并每约 2 秒做一次兜底扫描；Windows 约每秒轮询一次进程、活动文件和 rollout。某个软件退出时，只清理该软件的活动，不影响另一个 Provider。连续 30 分钟没有新事件的活动会自动回到空闲。
+App 在 macOS 用 FSEvents 监听活动文件和 Codex sessions，并每约 2 秒做一次兜底扫描。Windows 约每秒轮询一次进程、活动文件和 rollout。Antigravity 的实时审批状态随扫描更新。某个软件退出时，只清理该软件的活动。连续 30 分钟没有新事件的活动会自动回到空闲，仍在等待审批的 Antigravity 会话继续显示红灯。
 
 ___
 
@@ -69,7 +68,7 @@ ___
 
 ### macOS
 
-把 `dist/HarborLight.pkg` 发给别人，**双击**就会打开 macOS 安装器，装到「应用程序」，并自动配置 Codex、Cursor 用户级 Hooks 和开机自启。
+把 `dist/HarborLight.pkg` 发给别人，**双击**就会打开 macOS 安装器，装到「应用程序」，并自动配置用户级 Hooks 和开机自启。
 
 本地打安装包：
 
@@ -96,7 +95,7 @@ make package
 
 ### Windows
 
-推荐分发 `HarborLight-0.1.0-windows-x64-setup.exe`；ARM Windows 使用 `arm64-setup.exe`。安装器以当前用户权限安装到 `%LOCALAPPDATA%\HarborLight`，自动合并 `%USERPROFILE%\.codex\hooks.json` 和 `%USERPROFILE%\.cursor\hooks.json`、写入当前用户登录自启动并启动悬浮窗，不需要管理员权限。
+推荐分发 `HarborLight-0.1.0-windows-x64-setup.exe`，ARM Windows 使用 `arm64-setup.exe`。安装器以当前用户权限安装到 `%LOCALAPPDATA%\HarborLight`，自动合并用户级 Hooks、写入当前用户登录自启动并启动悬浮窗。
 
 当前本地 x64 安装包可以直接作为 GitHub Release 资源：
 
@@ -223,7 +222,7 @@ ___
 
 ## 四、Hooks 配置
 
-一键安装会同时合并 Codex 和 Cursor 的用户级 Hooks，**不会覆盖**已有条目。手动配置时，命令路径必须使用**绝对路径**。
+一键安装会合并四款工具的用户级 Hooks，并保留已有条目。手动配置时，命令路径必须使用**绝对路径**。
 
 安装后的典型命令：
 
@@ -271,7 +270,19 @@ macOS 编辑 `~/.cursor/hooks.json`，Windows 编辑 `%USERPROFILE%\.cursor\hook
 }
 ```
 
-### 事件映射
+### Antigravity App 和 Claude Code 桌面版
+
+| 工具 | 用户级配置 | 支持范围 |
+| --- | --- | --- |
+| Antigravity App | `~/.gemini/config/hooks.json` | 独立的 Antigravity App 本地会话 |
+| Claude Code | `~/.claude/settings.json` 或 `$CLAUDE_CONFIG_DIR/settings.json` | Claude Desktop 的本地 Code 标签页 |
+
+Windows 的 `~` 对应 `%USERPROFILE%`。可通过 Harbor Light 菜单重新安装 Hooks，然后开一个新会话验证灯态。
+
+- Antigravity 在模型开始执行时亮黄灯，当前会话等待用户审批时亮红灯，后台任务全部结束后短亮绿灯。取消会清理该会话。审批检测只查询 Antigravity 2.38.0 本地数据库中的会话和步骤状态。数据库缺失或版本改变导致读取失败时，仍可通过 Hooks 显示工作和完成状态。[Antigravity Hooks](https://antigravity.google/docs/hooks)
+- Claude Code 在用户提交后亮黄灯，审批请求亮红灯，该批工具执行结束时转黄，回复完成后短亮绿灯。旧版 Claude Code 若没有 `PostToolBatch` 事件，审批红灯会保留到本轮结束。部分审批通过约 6 秒后发出的 `permission_prompt` 通知补充识别。关闭会话会清理灯态，取消时若桌面端未发出中断或结束事件，则在下次交互或空闲超时后更新。[Claude Code Hooks](https://code.claude.com/docs/en/hooks)
+
+### Codex 和 Cursor 事件映射
 
 | Codex 事件 | 状态灯 |
 | --- | --- |
@@ -376,7 +387,7 @@ Windows 可在「设置 → 应用」中卸载，也可执行：
 & "$env:LOCALAPPDATA\HarborLight\HarborLight.exe" uninstall
 ```
 
-卸载会停止 App → 移除 LaunchAgent / 当前用户注册表自启动 → 只清理 Codex、Cursor `hooks.json` 中本工具写入的条目 → 删除活动状态、日志和窗口位置，不会覆盖或删除用户已有的其他 Hooks。
+卸载会停止 App，移除登录自启动和 Harbor Light 自己注册的 Hooks，然后清理活动状态和窗口位置。用户的其他 Hooks 会保留。若有配置文件清理失败，详情会留在 `~/.harbor-light.log`。
 
 ___
 

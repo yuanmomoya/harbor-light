@@ -9,6 +9,7 @@ use crate::providers::Provider;
 pub struct Paths {
     pub home: PathBuf,
     pub codex_home: Option<PathBuf>,
+    pub claude_home: Option<PathBuf>,
 }
 
 impl Paths {
@@ -18,10 +19,18 @@ impl Paths {
             .is_none()
             .then(|| std::env::var_os("CODEX_HOME").map(PathBuf::from))
             .flatten();
+        let claude_home = light_home
+            .is_none()
+            .then(|| std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from))
+            .flatten();
         let home = light_home
             .or_else(dirs::home_dir)
             .expect("cannot determine home directory");
-        Self { home, codex_home }
+        Self {
+            home,
+            codex_home,
+            claude_home,
+        }
     }
 
     pub fn status_file(&self) -> PathBuf {
@@ -63,6 +72,21 @@ impl Paths {
         self.home.join(".cursor/hooks.json")
     }
 
+    pub fn antigravity_hooks_file(&self) -> PathBuf {
+        self.home.join(".gemini/config/hooks.json")
+    }
+
+    pub fn antigravity_data_dir(&self) -> PathBuf {
+        self.home.join(".gemini/antigravity")
+    }
+
+    pub fn claude_settings_file(&self) -> PathBuf {
+        self.claude_home
+            .clone()
+            .unwrap_or_else(|| self.home.join(".claude"))
+            .join("settings.json")
+    }
+
     pub fn sessions_dir(&self) -> PathBuf {
         self.codex_dir().join("sessions")
     }
@@ -100,6 +124,7 @@ mod tests {
         let paths = Paths {
             home: PathBuf::from("/Users/demo"),
             codex_home: None,
+            claude_home: None,
         };
         assert_eq!(
             paths.status_file(),
@@ -118,6 +143,14 @@ mod tests {
             PathBuf::from("/Users/demo/.cursor/hooks.json")
         );
         assert_eq!(
+            paths.antigravity_hooks_file(),
+            PathBuf::from("/Users/demo/.gemini/config/hooks.json")
+        );
+        assert_eq!(
+            paths.claude_settings_file(),
+            PathBuf::from("/Users/demo/.claude/settings.json")
+        );
+        assert_eq!(
             paths.provider_activities_dir(Provider::Cursor),
             PathBuf::from("/Users/demo/.harbor-light/activities/cursor")
         );
@@ -132,6 +165,7 @@ mod tests {
         let paths = Paths {
             home: PathBuf::from("C:/Users/demo"),
             codex_home: Some(PathBuf::from("D:/shared-codex")),
+            claude_home: Some(PathBuf::from("D:/shared-claude")),
         };
         assert_eq!(
             paths.hooks_file(),
@@ -140,6 +174,10 @@ mod tests {
         assert_eq!(
             paths.sessions_dir(),
             PathBuf::from("D:/shared-codex/sessions")
+        );
+        assert_eq!(
+            paths.claude_settings_file(),
+            PathBuf::from("D:/shared-claude/settings.json")
         );
     }
 }

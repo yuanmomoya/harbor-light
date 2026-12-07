@@ -16,7 +16,7 @@ pub struct Cli {
 
 #[derive(Subcommand, Debug)]
 pub enum Command {
-    /// 编程软件的 hooks.json 调用：从 stdin 读事件并更新活动状态
+    /// 供编程软件调用，从 stdin 读事件并更新活动状态
     Hook {
         /// 事件来源；旧命令未传入时保持为 Codex
         #[arg(long, value_enum, default_value_t = Provider::Codex)]

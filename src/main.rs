@@ -1,6 +1,7 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 mod activity;
+mod antigravity_status;
 mod cli;
 mod hook;
 mod install;
@@ -26,7 +27,7 @@ mod app {
 fn main() {
     let cli = <cli::Cli as clap::Parser>::parse();
     if let Err(err) = cli::execute(cli) {
-        // Hook must stay quiet on stdout; everything else may print.
+        // Hook stdout belongs to the provider's protocol.
         let is_hook = std::env::args().nth(1).is_some_and(|a| a == "hook");
         if is_hook {
             let paths = paths::Paths::current();

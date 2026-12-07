@@ -8,7 +8,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW, WM_
 
 use crate::paths::{append_log, Paths};
 
-use super::{current_executable, install_provider_hooks, remove_all_provider_hooks};
+use super::{
+    current_executable, install_provider_hooks, remove_all_provider_hooks, report_hook_result,
+};
 
 pub const APP_NAME: &str = "HarborLight.exe";
 const WINDOW_CLASS_NAME: &str = "HarborLightTrafficWindow";
@@ -92,7 +94,7 @@ pub fn install(
         }
     }
 
-    install_provider_hooks(paths, &app_bin)?;
+    let hooks_configured = report_hook_result(paths, install_provider_hooks(paths, &app_bin));
     set_autostart(&app_bin)?;
 
     if !skip_launch {
@@ -108,12 +110,14 @@ pub fn install(
     append_log(
         paths,
         &format!(
-            "installed windows app={} providers=codex,cursor autostart=true skip_bundle={skip_bundle}",
+            "installed windows app={} hooks_configured={hooks_configured} autostart=true skip_bundle={skip_bundle}",
             app_bin.display()
         ),
     );
     println!("已安装 {}", app_bin.display());
-    println!("已配置 Codex 和 Cursor 用户级 Hooks。");
+    if hooks_configured {
+        println!("已配置 Codex、Cursor、Antigravity 和 Claude Code 用户级 Hooks。");
+    }
     println!("已为当前 Windows 用户启用登录自启动。");
     Ok(app_bin)
 }
@@ -167,10 +171,12 @@ pub fn uninstall(paths: &Paths, dest: Option<PathBuf>) -> Result<()> {
     remove_autostart();
     close_running_window();
     std::thread::sleep(Duration::from_millis(250));
-    let _ = remove_all_provider_hooks(paths);
+    let hooks_removed = report_hook_result(paths, remove_all_provider_hooks(paths));
     let _ = crate::activity::clear_all_activities(paths);
     let _ = fs::remove_file(paths.status_file());
-    let _ = fs::remove_file(paths.log_file());
+    if hooks_removed {
+        let _ = fs::remove_file(paths.log_file());
+    }
     let _ = fs::remove_file(paths.home.join(".codex-status-light.log"));
     let _ = fs::remove_file(paths.windows_position_file());
     let _ = fs::remove_file(paths.home.join(".codex-light-window-windows.json"));
@@ -186,6 +192,12 @@ pub fn uninstall(paths: &Paths, dest: Option<PathBuf>) -> Result<()> {
             fs::remove_file(&app_bin).with_context(|| format!("无法删除 {}", app_bin.display()))?;
             remove_empty_parent(&app_bin);
         }
+    }
+    if !hooks_removed {
+        bail!(
+            "Harbor Light 已移除，部分 Hooks 清理失败，请查看 {}",
+            paths.log_file().display()
+        );
     }
     println!("已卸载 Harbor Light。若从安装器安装，Windows 会继续清理安装目录。");
     Ok(())

@@ -43,7 +43,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::activity::{
-    read_activities, remove_provider_activities, resolve_display_state, ProviderResets,
+    read_display_activities, remove_provider_activities, resolve_display_state, ProviderResets,
 };
 use crate::paths::{append_log, Paths};
 use crate::providers::Provider;
@@ -133,10 +133,11 @@ impl AppState {
         }
 
         let hook = read_current(&self.paths).ok().flatten();
-        let activities = read_activities(&self.paths).unwrap_or_else(|error| {
-            append_log(&self.paths, &format!("read activities failed: {error:#}"));
-            Vec::new()
-        });
+        let activities = read_display_activities(&self.paths, &self.provider_resets)
+            .unwrap_or_else(|error| {
+                append_log(&self.paths, &format!("read activities failed: {error:#}"));
+                Vec::new()
+            });
         let sessions = scan_sessions(&self.paths.sessions_dir());
         let next =
             resolve_display_state(hook.as_ref(), &activities, &sessions, &self.provider_resets);
