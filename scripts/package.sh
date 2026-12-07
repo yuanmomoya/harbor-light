@@ -18,4 +18,4 @@ if [[ ! -x "$BIN" ]]; then
 fi
 mkdir -p dist
 "$BIN" package --out dist --zip
-exec ./scripts/make-pkg.sh
+exec /bin/zsh ./scripts/make-pkg.sh

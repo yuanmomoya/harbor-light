@@ -14,5 +14,5 @@
     <choice id="com.harborlight.app" visible="false">
         <pkg-ref id="com.harborlight.app"/>
     </choice>
-    <pkg-ref id="com.harborlight.app" version="0.1.0" onConclusion="none">HarborLight-component.pkg</pkg-ref>
+    <pkg-ref id="com.harborlight.app" version="0.1.1" onConclusion="none">HarborLight-component.pkg</pkg-ref>
 </installer-gui-script>

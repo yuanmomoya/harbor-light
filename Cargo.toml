@@ -1,6 +1,6 @@
 [package]
 name = "harbor-light"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "可跨屏拖动的 AI 编程工具红绿灯状态悬浮窗"
 license = "MIT"

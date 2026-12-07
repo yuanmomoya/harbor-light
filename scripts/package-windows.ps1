@@ -30,8 +30,8 @@ if (Test-Path $stage) {
 New-Item -ItemType Directory -Force -Path $stage | Out-Null
 
 rustup target add $target
-cargo test
-cargo build --release --target $target
+cargo test --locked
+cargo build --locked --release --target $target
 
 $builtExe = Join-Path $projectRoot "target/$target/release/harbor-light.exe"
 $stagedExe = Join-Path $stage "HarborLight.exe"

@@ -3,17 +3,19 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 ROOT="$(pwd)"
-APP="${ROOT}/dist/HarborLight.app"
+DIST_DIR="${1:-${ROOT}/dist}"
+APP="${DIST_DIR}/HarborLight.app"
 if [[ ! -d "$APP" ]]; then
   echo "请先打包 App：make package 或 ./scripts/package.sh" >&2
   exit 1
 fi
+VERSION=$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$APP/Contents/Info.plist")
 
-STAGE="${ROOT}/dist/pkg-root"
-SCRIPTS="${ROOT}/dist/pkg-scripts"
-COMPONENT="${ROOT}/dist/HarborLight-component.pkg"
-PRODUCT="${ROOT}/dist/HarborLight.pkg"
-DISTXML="${ROOT}/dist/distribution.xml"
+STAGE="${DIST_DIR}/pkg-root"
+SCRIPTS="${DIST_DIR}/pkg-scripts"
+COMPONENT="${DIST_DIR}/HarborLight-component.pkg"
+PRODUCT="${DIST_DIR}/HarborLight.pkg"
+DISTXML="${DIST_DIR}/distribution.xml"
 
 rm -rf "$STAGE" "$SCRIPTS"
 mkdir -p "$STAGE"
@@ -31,7 +33,7 @@ pkgbuild \
   --component-plist "${ROOT}/resources/installer/component.plist" \
   --scripts "$SCRIPTS" \
   --identifier com.harborlight.app \
-  --version 0.1.0 \
+  --version "$VERSION" \
   --ownership recommended \
   "$COMPONENT"
 
@@ -57,14 +59,14 @@ cat > "$DISTXML" <<EOF
     <choice id="com.harborlight.app" visible="false">
         <pkg-ref id="com.harborlight.app"/>
     </choice>
-    <pkg-ref id="com.harborlight.app" version="0.1.0" onConclusion="none">HarborLight-component.pkg</pkg-ref>
+    <pkg-ref id="com.harborlight.app" version="${VERSION}" onConclusion="none">HarborLight-component.pkg</pkg-ref>
 </installer-gui-script>
 EOF
 
 productbuild \
   --distribution "$DISTXML" \
   --resources "${ROOT}/resources/installer" \
-  --package-path "${ROOT}/dist" \
+  --package-path "${DIST_DIR}" \
   "$PRODUCT"
 
 rm -rf "$STAGE" "$SCRIPTS" "$COMPONENT" "$DISTXML"
