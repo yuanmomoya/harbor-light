@@ -123,6 +123,7 @@ impl HookProvider for AntigravityProvider {
             HookAction::UpdateActive {
                 activity,
                 preserve_waiting: false,
+                approval: None,
             }
         })
     }

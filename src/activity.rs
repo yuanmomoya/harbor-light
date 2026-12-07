@@ -8,8 +8,8 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::paths::Paths;
-use crate::providers::{HookAction, NormalizedActivity, Provider};
-use crate::sessions::{SessionSnapshot, WORKING_IDLE_AFTER};
+use crate::providers::{ApprovalUpdate, HookAction, NormalizedActivity, Provider};
+use crate::sessions::{is_active, SessionSnapshot, WORKING_IDLE_AFTER};
 use crate::status::{apply_done_timeout, DisplayState, LightState, StatusSnapshot};
 
 pub type ProviderResets = BTreeMap<Provider, DateTime<Utc>>;
@@ -23,6 +23,9 @@ pub struct ActivitySnapshot {
     pub conversation_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub generation_id: Option<String>,
+    /// 本轮尚未结清的审批。相同工具和参数可能被调用多次，因此保留重复项。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_approvals: Vec<Option<String>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub workspace_roots: Vec<String>,
     pub state: LightState,
@@ -38,6 +41,7 @@ impl From<NormalizedActivity> for ActivitySnapshot {
             activity_id: activity.activity_id,
             conversation_id: activity.conversation_id,
             generation_id: activity.generation_id,
+            pending_approvals: Vec::new(),
             workspace_roots: activity.workspace_roots,
             state: activity.state,
             updated_at: Utc::now(),
@@ -57,7 +61,8 @@ pub fn apply_hook_action(paths: &Paths, action: HookAction) -> Result<Option<Act
         HookAction::UpdateActive {
             activity,
             preserve_waiting,
-        } => update_active_turn(paths, activity, preserve_waiting),
+            approval,
+        } => update_active_turn(paths, activity, preserve_waiting, approval),
         HookAction::Touch {
             provider,
             activity_id,
@@ -113,7 +118,10 @@ pub fn write_activity(paths: &Paths, snapshot: &ActivitySnapshot) -> Result<()> 
         if merged.conversation_id.is_none() {
             merged.conversation_id = existing.conversation_id;
         }
-        if merged.generation_id.is_none() && merged.provider != Provider::ClaudeCode {
+        // Codex 和 Claude Code 的提交事件开始新一轮，即使缺少轮次 ID，也要丢弃旧 ID。
+        if merged.generation_id.is_none()
+            && !matches!(merged.provider, Provider::ClaudeCode | Provider::Codex)
+        {
             merged.generation_id = existing.generation_id;
         }
         if merged.workspace_roots.is_empty() {
@@ -127,15 +135,19 @@ fn update_active_turn(
     paths: &Paths,
     activity: NormalizedActivity,
     preserve_waiting: bool,
+    approval: Option<ApprovalUpdate>,
 ) -> Result<Option<ActivitySnapshot>> {
     let _lock = lock_provider_activities(paths, activity.provider)?;
     let path = activity_path(paths, activity.provider, &activity.activity_id);
-    let Some(mut snapshot) = read_activity(&path)? else {
-        return Ok(None);
+    let mut snapshot = match read_activity(&path)? {
+        Some(snapshot) if is_active(snapshot.state) => snapshot,
+        // 提交 Hook 可能漏发，明确的审批请求仍可为尚无记录的会话亮红灯。
+        None if matches!(approval, Some(ApprovalUpdate::Requested(_))) => {
+            fs::create_dir_all(paths.provider_activities_dir(activity.provider))?;
+            ActivitySnapshot::from(activity.clone())
+        }
+        _ => return Ok(None),
     };
-    if !matches!(snapshot.state, LightState::Working | LightState::Waiting) {
-        return Ok(None);
-    }
     if different_generation(&snapshot, activity.generation_id.as_deref()) {
         return Ok(None);
     }
@@ -145,7 +157,24 @@ fn update_active_turn(
     if !activity.workspace_roots.is_empty() {
         snapshot.workspace_roots = activity.workspace_roots;
     }
-    if !preserve_waiting || snapshot.state != LightState::Waiting {
+    match approval {
+        Some(ApprovalUpdate::Requested(key)) => snapshot.pending_approvals.push(key),
+        Some(ApprovalUpdate::ToolCompleted(key)) => {
+            // 一次工具完成只结清一条匹配的审批，其他并行请求继续等待。
+            if let Some(index) = snapshot
+                .pending_approvals
+                .iter()
+                .position(|pending| *pending == key)
+            {
+                snapshot.pending_approvals.remove(index);
+            }
+        }
+        None if !is_active(activity.state) => snapshot.pending_approvals.clear(),
+        None => {}
+    }
+    if !snapshot.pending_approvals.is_empty() {
+        snapshot.state = LightState::Waiting;
+    } else if !preserve_waiting || snapshot.state != LightState::Waiting {
         snapshot.state = activity.state;
     }
     snapshot.event = activity.event;
@@ -162,9 +191,9 @@ fn different_generation(snapshot: &ActivitySnapshot, incoming: Option<&str>) -> 
         .is_some_and(|(current, incoming)| current != incoming)
 }
 
-// Serialize new providers' read-modify-write operations across hook processes.
+// 同一工具的 Hook 可由多个进程并发触发，读改写需要串行，避免丢失待审批项。
 fn lock_provider_activities(paths: &Paths, provider: Provider) -> Result<Option<fs::File>> {
-    if !matches!(provider, Provider::Antigravity | Provider::ClaudeCode) {
+    if provider == Provider::Cursor {
         return Ok(None);
     }
     let dir = paths.activities_dir();
@@ -313,12 +342,9 @@ pub fn clear_all_activities(paths: &Paths) -> Result<usize> {
     Ok(removed)
 }
 
-/// Resolve all provider activities plus the legacy Codex snapshot and rollout
-/// fallback into the lamps that should be displayed together.
+/// 将各工具的活动、Codex 旧状态文件和会话日志合并为最终灯态。
 ///
-/// Hook activities are authoritative for their conversation. This prevents a
-/// Codex rollout's older `working` fallback from manufacturing a yellow lamp
-/// for the same conversation while its hook reports `waiting`.
+/// 先合并同一会话的记录，再计算灯态超时。绿灯熄灭后，完成记录仍能压住同一轮的旧黄灯。
 pub fn resolve_display_state(
     legacy: Option<&StatusSnapshot>,
     activities: &[ActivitySnapshot],
@@ -326,76 +352,109 @@ pub fn resolve_display_state(
     resets: &ProviderResets,
 ) -> DisplayState {
     let now = Utc::now();
-    let mut states = BTreeMap::<String, (u8, LightState)>::new();
-
-    for activity in activities {
-        insert_source(
-            &mut states,
-            format!("{}:{}", activity.provider, activity.activity_id),
-            3,
-            effective_state(
-                activity.state,
-                activity.updated_at,
-                resets.get(&activity.provider).copied(),
-                now,
-            ),
-        );
-    }
-
-    let codex_reset = resets.get(&Provider::Codex).copied();
+    let mut rollouts = BTreeMap::<String, &SessionSnapshot>::new();
     for session in codex_sessions {
         let identity = session
             .session_id
-            .as_deref()
-            .map(|id| format!("codex:{id}"))
-            .unwrap_or_else(|| format!("codex-rollout:{}", session.path.display()));
-        insert_source(
-            &mut states,
-            identity,
-            1,
-            effective_state(session.state, session.updated_at, codex_reset, now),
-        );
+            .clone()
+            .unwrap_or_else(|| format!("rollout:{}", session.path.display()));
+        rollouts
+            .entry(identity)
+            .and_modify(|selected| {
+                if rollout_is_newer(session, selected) {
+                    *selected = session;
+                }
+            })
+            .or_insert(session);
     }
 
+    let mut states = Vec::new();
+    let mut observed_codex = std::collections::BTreeSet::new();
+    for activity in activities {
+        let mut state = (activity.state, activity.updated_at);
+        if activity.provider == Provider::Codex {
+            let id = activity
+                .conversation_id
+                .as_deref()
+                .unwrap_or(&activity.activity_id);
+            observed_codex.insert(id);
+            state = reconcile_codex(
+                state,
+                activity.generation_id.as_deref(),
+                rollouts.remove(id),
+            );
+        }
+        states.push(effective_state(
+            state.0,
+            state.1,
+            resets.get(&activity.provider).copied(),
+            now,
+        ));
+    }
+
+    let codex_reset = resets.get(&Provider::Codex).copied();
+    // 已有活动记录的会话不再计算旧状态文件，避免同一会话同时贡献红灯和黄灯。
     if let Some(legacy) = legacy.filter(|snapshot| snapshot.age() < chrono::Duration::hours(2)) {
-        let identity = legacy
-            .session_id
-            .as_deref()
-            .map(|id| format!("codex:{id}"))
-            .unwrap_or_else(|| "codex-legacy".into());
-        insert_source(
-            &mut states,
-            identity,
-            2,
-            effective_state(legacy.state, legacy.updated_at, codex_reset, now),
-        );
+        let id = legacy.session_id.as_deref();
+        if !id.is_some_and(|id| observed_codex.contains(id)) {
+            let state = reconcile_codex(
+                (legacy.state, legacy.updated_at),
+                None,
+                id.and_then(|id| rollouts.remove(id)),
+            );
+            states.push(effective_state(state.0, state.1, codex_reset, now));
+        }
     }
+    states.extend(
+        rollouts
+            .into_values()
+            .map(|session| effective_state(session.state, session.updated_at, codex_reset, now)),
+    );
 
-    DisplayState::from_states(states.into_values().map(|(_, state)| state))
+    DisplayState::from_states(states)
 }
 
-fn insert_source(
-    states: &mut BTreeMap<String, (u8, LightState)>,
-    identity: String,
-    precedence: u8,
-    state: LightState,
-) {
-    // Idle sources carry no display information and must not mask a fresher
-    // lower-precedence fallback.
-    if state == LightState::Idle {
-        return;
+fn rollout_is_newer(candidate: &SessionSnapshot, current: &SessionSnapshot) -> bool {
+    // 同一轮的终止记录优先。比较不同轮次时先看开轮时间，避免旧轮迟到的日志胜出。
+    if candidate.turn_id.is_some() && candidate.turn_id == current.turn_id {
+        return (!is_active(candidate.state), candidate.updated_at)
+            > (!is_active(current.state), current.updated_at);
     }
-    match states.get_mut(&identity) {
-        Some((current_precedence, current_state)) if *current_precedence > precedence => {}
-        Some((current_precedence, current_state)) if *current_precedence == precedence => {
-            if state.priority() > current_state.priority() {
-                *current_state = state;
-            }
-        }
-        Some(current) => *current = (precedence, state),
-        None => {
-            states.insert(identity, (precedence, state));
-        }
+    let current_turn = current.started_at.unwrap_or(current.updated_at);
+    let candidate_turn = candidate.started_at.unwrap_or(candidate.updated_at);
+    (
+        candidate_turn,
+        candidate.updated_at,
+        !is_active(candidate.state),
+    ) > (current_turn, current.updated_at, !is_active(current.state))
+}
+
+fn reconcile_codex(
+    hook: (LightState, DateTime<Utc>),
+    hook_turn: Option<&str>,
+    rollout: Option<&SessionSnapshot>,
+) -> (LightState, DateTime<Utc>) {
+    let Some(rollout) = rollout else { return hook };
+    let matching_turn = hook_turn
+        .zip(rollout.turn_id.as_deref())
+        .map(|(hook, rollout)| hook == rollout);
+    let (state, updated_at) = hook;
+    let rollout_is_terminal = !is_active(rollout.state);
+
+    // 同一轮的终止记录优先于迟到的工作或审批 Hook。不同轮次只在日志明确记录了较晚的开轮时接管。
+    // 旧记录缺少轮次 ID 时按事件时间补判，普通进度不会覆盖 Hook 的等待审批状态。
+    if (matching_turn == Some(true) && rollout_is_terminal && is_active(state))
+        || (matching_turn != Some(true)
+            && rollout.started_at.is_some_and(|start| start > updated_at))
+        || (matching_turn != Some(false) && rollout_is_terminal && rollout.updated_at >= updated_at)
+        || (matching_turn != Some(false)
+            && state == LightState::Working
+            && is_active(rollout.state)
+            && rollout.updated_at > updated_at)
+    {
+        (rollout.state, rollout.updated_at)
+    } else {
+        hook
     }
 }
 
@@ -405,7 +464,7 @@ fn effective_state(
     reset_at: Option<DateTime<Utc>>,
     now: DateTime<Utc>,
 ) -> LightState {
-    let active = matches!(state, LightState::Working | LightState::Waiting);
+    let active = is_active(state);
     if active && reset_at.is_some_and(|reset| updated_at <= reset) {
         return LightState::Idle;
     }
@@ -425,7 +484,7 @@ fn activity_path(paths: &Paths, provider: Provider, activity_id: &str) -> PathBu
         .join(format!("{hash:016x}.json"))
 }
 
-fn fnv1a64(bytes: &[u8]) -> u64 {
+pub(crate) fn fnv1a64(bytes: &[u8]) -> u64 {
     let mut hash = 0xcbf29ce484222325_u64;
     for byte in bytes {
         hash ^= u64::from(*byte);
@@ -473,6 +532,7 @@ mod tests {
             activity_id: id.into(),
             conversation_id: Some(id.into()),
             generation_id: None,
+            pending_approvals: Vec::new(),
             workspace_roots: vec![format!("/{id}")],
             state,
             updated_at: Utc::now(),
@@ -571,11 +631,115 @@ mod tests {
         let sessions = [SessionSnapshot {
             path: PathBuf::from("rollout-same.jsonl"),
             session_id: Some("same".into()),
+            turn_id: None,
+            started_at: None,
             state: LightState::Working,
             updated_at: Utc::now(),
         }];
         assert_eq!(
             resolve_display_state(None, &[waiting], &sessions, &ProviderResets::new()),
+            DisplayState::WAITING
+        );
+    }
+
+    #[test]
+    fn codex_rapid_cancel_clears_hook_and_legacy_working_state() {
+        let (_dir, paths) = paths_in_tmp();
+        let now = Utc::now();
+        let mut working = activity(Provider::Codex, "same", LightState::Working);
+        working.event = "UserPromptSubmit".into();
+        working.updated_at = now - chrono::Duration::seconds(2);
+        let legacy = StatusSnapshot {
+            state: working.state,
+            updated_at: working.updated_at,
+            source: "hook".into(),
+            event: Some(working.event.clone()),
+            session_id: working.conversation_id.clone(),
+        };
+        let rollout = paths.home.join("rollout-same.jsonl");
+        let trace = [
+            serde_json::json!({"type":"session_meta","payload":{"id":"same"}}),
+            serde_json::json!({
+                "timestamp": working.updated_at, "type":"event_msg",
+                "payload":{"type":"task_started","turn_id":"turn-a"}
+            }),
+            serde_json::json!({
+                "timestamp": now, "type":"event_msg",
+                "payload":{"type":"turn_aborted","turn_id":"turn-a","reason":"interrupted"}
+            }),
+        ];
+        fs::write(rollout, trace.map(|line| line.to_string()).join("\n")).unwrap();
+        let sessions =
+            [crate::sessions::parse_rollout(&paths.home.join("rollout-same.jsonl")).unwrap()];
+        assert_eq!(
+            resolve_display_state(Some(&legacy), &[working], &sessions, &ProviderResets::new()),
+            DisplayState::IDLE
+        );
+    }
+
+    #[test]
+    fn codex_expired_completion_masks_stale_rollout_but_not_a_new_turn() {
+        let now = Utc::now();
+        let mut done = activity(Provider::Codex, "same", LightState::Done);
+        done.generation_id = Some("old".into());
+        done.updated_at = now - chrono::Duration::seconds(6);
+        let stale = SessionSnapshot {
+            path: PathBuf::from("rollout-old.jsonl"),
+            session_id: Some("same".into()),
+            turn_id: done.generation_id.clone(),
+            started_at: Some(now - chrono::Duration::seconds(12)),
+            state: LightState::Working,
+            updated_at: now - chrono::Duration::seconds(4),
+        };
+        assert_eq!(
+            resolve_display_state(
+                None,
+                std::slice::from_ref(&done),
+                std::slice::from_ref(&stale),
+                &ProviderResets::new(),
+            ),
+            DisplayState::IDLE
+        );
+        let newer = SessionSnapshot {
+            path: PathBuf::from("rollout-new.jsonl"),
+            turn_id: Some("new".into()),
+            started_at: Some(now - chrono::Duration::seconds(2)),
+            updated_at: now,
+            ..stale.clone()
+        };
+        assert_eq!(
+            resolve_display_state(None, &[done], &[newer, stale], &ProviderResets::new()),
+            DisplayState::WORKING
+        );
+    }
+
+    #[test]
+    fn older_rollout_for_same_turn_cannot_outvote_cancel_or_other_providers() {
+        let now = Utc::now();
+        let base = SessionSnapshot {
+            path: PathBuf::from("rollout-original.jsonl"),
+            session_id: Some("same".into()),
+            turn_id: Some("turn-a".into()),
+            started_at: Some(now - chrono::Duration::seconds(8)),
+            state: LightState::Idle,
+            updated_at: now - chrono::Duration::seconds(4),
+        };
+        let duplicate = SessionSnapshot {
+            path: PathBuf::from("rollout-copy.jsonl"),
+            state: LightState::Working,
+            updated_at: now,
+            ..base.clone()
+        };
+        let mut late_hook = activity(Provider::Codex, "same", LightState::Waiting);
+        late_hook.generation_id = base.turn_id.clone();
+        let cursor = activity(Provider::Cursor, "same", LightState::Waiting);
+        assert_eq!(
+            resolve_display_state(
+                None,
+                &[late_hook, cursor],
+                &[base, duplicate],
+                &ProviderResets::new(),
+            ),
             DisplayState::WAITING
         );
     }

@@ -118,6 +118,7 @@ impl HookProvider for ClaudeCodeProvider {
             HookAction::UpdateActive {
                 activity,
                 preserve_waiting,
+                approval: None,
             }
         })
     }

@@ -112,13 +112,21 @@ pub struct NormalizedActivity {
     pub event: String,
 }
 
+/// 审批请求和工具完成事件共享匹配键。旧版 Hook 缺少匹配字段时，键为 `None`。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ApprovalUpdate {
+    Requested(Option<String>),
+    ToolCompleted(Option<String>),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HookAction {
     Upsert(NormalizedActivity),
-    /// Update an active turn if the event still belongs to that turn.
+    /// 更新匹配的活动轮次。明确的审批请求也可以为缺失的活动补建记录。
     UpdateActive {
         activity: NormalizedActivity,
         preserve_waiting: bool,
+        approval: Option<ApprovalUpdate>,
     },
     Touch {
         provider: Provider,

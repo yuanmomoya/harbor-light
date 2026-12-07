@@ -17,6 +17,9 @@ pub const WORKING_IDLE_AFTER: std::time::Duration = std::time::Duration::from_se
 pub struct SessionSnapshot {
     pub path: PathBuf,
     pub session_id: Option<String>,
+    pub turn_id: Option<String>,
+    /// 只有日志明确记录了 `task_started` 才有值，用来区分新一轮与旧轮的迟到事件。
+    pub started_at: Option<DateTime<Utc>>,
     pub state: LightState,
     pub updated_at: DateTime<Utc>,
 }
@@ -45,85 +48,6 @@ pub fn scan_sessions(sessions_dir: &Path) -> Vec<SessionSnapshot> {
         .into_iter()
         .filter_map(|(path, _)| parse_rollout(&path))
         .collect()
-}
-
-#[cfg(test)]
-pub fn aggregate_sessions(sessions: &[SessionSnapshot]) -> LightState {
-    crate::status::aggregate_states(sessions.iter().map(|s| s.state))
-}
-
-/// Combine the latest hook snapshot with rollout-file sessions.
-/// Hooks win on `waiting` (JSONL does not record permission prompts).
-#[cfg(test)]
-pub fn resolve_display_state(
-    hook: Option<&crate::status::StatusSnapshot>,
-    sessions: &[SessionSnapshot],
-) -> LightState {
-    resolve_display_state_after(hook, sessions, None)
-}
-
-/// Resolve the aggregate state, optionally ignoring active states recorded
-/// before a known Codex application termination.
-#[cfg(test)]
-pub fn resolve_display_state_after(
-    hook: Option<&crate::status::StatusSnapshot>,
-    sessions: &[SessionSnapshot],
-    activity_reset_at: Option<DateTime<Utc>>,
-) -> LightState {
-    use crate::status::{aggregate_states, apply_done_timeout};
-
-    let now = Utc::now();
-    let session_state = aggregate_states(sessions.iter().map(|session| {
-        effective_active_state(session.state, session.updated_at, activity_reset_at, now)
-    }));
-    let mut states = vec![session_state];
-    if let Some(hook) = hook {
-        if hook.age() < chrono::Duration::hours(2) {
-            states.push(effective_active_state(
-                hook.state,
-                hook.updated_at,
-                activity_reset_at,
-                now,
-            ));
-        }
-    }
-    let aggregated = aggregate_states(states);
-    if aggregated != LightState::Done {
-        return aggregated;
-    }
-    let mut newest_done: Option<chrono::DateTime<chrono::Utc>> = None;
-    if let Some(hook) = hook.filter(|h| h.state == LightState::Done) {
-        newest_done = Some(hook.updated_at);
-    }
-    for session in sessions {
-        if session.state == LightState::Done {
-            newest_done = Some(match newest_done {
-                Some(ts) => ts.max(session.updated_at),
-                None => session.updated_at,
-            });
-        }
-    }
-    apply_done_timeout(LightState::Done, newest_done)
-}
-
-#[cfg(test)]
-fn effective_active_state(
-    state: LightState,
-    updated_at: DateTime<Utc>,
-    activity_reset_at: Option<DateTime<Utc>>,
-    now: DateTime<Utc>,
-) -> LightState {
-    let is_active = matches!(state, LightState::Working | LightState::Waiting);
-    if is_active && activity_reset_at.is_some_and(|reset_at| updated_at <= reset_at) {
-        return LightState::Idle;
-    }
-
-    let stale_after = chrono::Duration::from_std(WORKING_IDLE_AFTER).unwrap();
-    if state == LightState::Working && now - updated_at >= stale_after {
-        return LightState::Idle;
-    }
-
-    state
 }
 
 fn recent_rollout_files(sessions_dir: &Path) -> Vec<(PathBuf, std::time::SystemTime)> {
@@ -189,8 +113,7 @@ pub fn parse_rollout(path: &Path) -> Option<SessionSnapshot> {
 
 fn parse_rollout_text(path: &Path, raw: &str) -> Option<SessionSnapshot> {
     let mut session_id = session_id_from_filename(path);
-    let mut last_task: Option<(String, DateTime<Utc>)> = None;
-    let mut updated_at = file_mtime_utc(path);
+    let mut last_task: Option<SessionSnapshot> = None;
 
     for line in raw.lines() {
         let line = line.trim();
@@ -200,9 +123,6 @@ fn parse_rollout_text(path: &Path, raw: &str) -> Option<SessionSnapshot> {
         let Ok(env) = serde_json::from_str::<Envelope>(line) else {
             continue;
         };
-        if let Some(ts) = env.timestamp.as_deref().and_then(parse_ts) {
-            updated_at = ts;
-        }
         match env.kind.as_deref() {
             Some("session_meta") => {
                 if let Some(id) = env
@@ -215,13 +135,10 @@ fn parse_rollout_text(path: &Path, raw: &str) -> Option<SessionSnapshot> {
                 }
             }
             Some("event_msg") => {
-                let subtype = env
-                    .payload
-                    .get("type")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                match subtype.as_str() {
+                let Some(event) = env.payload.get("type").and_then(|value| value.as_str()) else {
+                    continue;
+                };
+                let state = match event {
                     "task_started"
                     | "exec_command_begin"
                     | "exec_command_end"
@@ -231,51 +148,74 @@ fn parse_rollout_text(path: &Path, raw: &str) -> Option<SessionSnapshot> {
                     | "mcp_tool_call_end"
                     | "agent_reasoning"
                     | "agent_message"
-                    | "item_completed" => {
-                        last_task = Some(("task_started".into(), updated_at));
-                    }
+                    | "item_completed" => LightState::Working,
                     "exec_approval_request"
                     | "apply_patch_approval_request"
                     | "request_permissions"
                     | "request_user_input"
-                    | "elicitation_request" => {
-                        last_task = Some(("waiting".into(), updated_at));
+                    | "elicitation_request" => LightState::Waiting,
+                    "task_complete" => LightState::Done,
+                    "turn_aborted" => LightState::Idle,
+                    _ => continue,
+                };
+                let turn_id = env.payload.get("turn_id").and_then(|value| value.as_str());
+                // 只有能推断灯态的事件才更新时间，其他日志不能延长黄灯或红灯。
+                let updated_at = env
+                    .timestamp
+                    .as_deref()
+                    .and_then(parse_ts)
+                    .unwrap_or_else(|| file_mtime_utc(path));
+                if let Some(current) = last_task.as_mut().filter(|_| event != "task_started") {
+                    // 普通进度不能重开已停止的轮次，也不能清除显式等待审批的状态。
+                    if current
+                        .turn_id
+                        .as_deref()
+                        .zip(turn_id)
+                        .is_some_and(|(saved, incoming)| saved != incoming)
+                        || updated_at < current.updated_at
+                        || (!is_active(current.state) && is_active(state))
+                        || (current.state == LightState::Waiting
+                            && matches!(
+                                event,
+                                "agent_reasoning" | "agent_message" | "item_completed"
+                            ))
+                    {
+                        continue;
                     }
-                    "task_complete" | "turn_aborted" => {
-                        last_task = Some((subtype, updated_at));
+                    current.state = state;
+                    current.updated_at = updated_at;
+                    if current.turn_id.is_none() {
+                        current.turn_id = turn_id.map(str::to_owned);
                     }
-                    _ => {}
+                } else {
+                    last_task = Some(SessionSnapshot {
+                        path: path.to_path_buf(),
+                        session_id: None,
+                        turn_id: turn_id.map(str::to_owned),
+                        started_at: (event == "task_started").then_some(updated_at),
+                        state,
+                        updated_at,
+                    });
                 }
             }
             _ => {}
         }
     }
 
-    let state = match last_task {
-        Some((ref kind, _)) if kind == "task_started" => LightState::Working,
-        Some((ref kind, ts)) if kind == "waiting" => {
-            updated_at = ts;
-            LightState::Waiting
-        }
-        Some((ref kind, ts)) if kind == "task_complete" || kind == "turn_aborted" => {
-            updated_at = ts;
-            LightState::Done
-        }
-        _ => LightState::Idle,
-    };
+    let mut snapshot = last_task?;
+    snapshot.session_id = session_id;
+    Some(snapshot)
+}
 
-    Some(SessionSnapshot {
-        path: path.to_path_buf(),
-        session_id,
-        state,
-        updated_at,
-    })
+pub(crate) fn is_active(state: LightState) -> bool {
+    matches!(state, LightState::Working | LightState::Waiting)
 }
 
 fn session_id_from_filename(path: &Path) -> Option<String> {
     let name = path.file_stem()?.to_str()?;
-    // rollout-2026-08-20T03-34-00-<uuid>
-    name.rsplit('-').next().map(str::to_string)
+    // 缺少会话元数据时，从 rollout-2026-08-20T03-34-00-<uuid> 保留完整会话 ID。
+    let id = name.strip_prefix("rollout-")?.get(20..)?;
+    (!id.is_empty()).then(|| id.to_owned())
 }
 
 fn parse_ts(raw: &str) -> Option<DateTime<Utc>> {
@@ -296,6 +236,10 @@ fn file_mtime_utc(path: &Path) -> DateTime<Utc> {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    use crate::activity::{resolve_display_state, ProviderResets};
+    use crate::providers::Provider;
+    use crate::status::{DisplayState, StatusSnapshot};
 
     use tempfile::tempdir;
 
@@ -322,14 +266,28 @@ mod tests {
     }
 
     #[test]
-    fn abort_after_start_means_done() {
+    fn abort_after_start_means_idle() {
         let text = r#"
 {"timestamp":"2026-08-20T03:00:00Z","type":"event_msg","payload":{"type":"task_started"}}
 {"timestamp":"2026-08-20T03:00:05Z","type":"event_msg","payload":{"type":"token_count"}}
 {"timestamp":"2026-08-20T03:00:10Z","type":"event_msg","payload":{"type":"turn_aborted","reason":"interrupted"}}
+{"timestamp":"2026-08-20T03:00:11Z","type":"event_msg","payload":{"type":"item_completed"}}
 "#;
         let snap = parse_rollout_text(Path::new("rollout.jsonl"), text).unwrap();
-        assert_eq!(snap.state, LightState::Done);
+        assert_eq!(snap.state, LightState::Idle);
+    }
+
+    #[test]
+    fn generic_item_completion_does_not_clear_pending_rollout_approval() {
+        let text = r#"
+{"timestamp":"2026-08-20T03:00:00Z","type":"event_msg","payload":{"type":"task_started","turn_id":"current"}}
+{"timestamp":"2026-08-20T03:00:05Z","type":"event_msg","payload":{"type":"exec_approval_request","turn_id":"current"}}
+{"timestamp":"2026-08-20T03:00:06Z","type":"event_msg","payload":{"type":"item_completed","turn_id":"current"}}
+{"timestamp":"2026-08-20T03:00:07Z","type":"event_msg","payload":{"type":"task_complete","turn_id":"older"}}
+"#;
+        let snap = parse_rollout_text(Path::new("rollout.jsonl"), text).unwrap();
+        assert_eq!(snap.state, LightState::Waiting);
+        assert_eq!(snap.turn_id.as_deref(), Some("current"));
     }
 
     #[test]
@@ -337,8 +295,7 @@ mod tests {
         let text = r#"
 {"timestamp":"2026-08-20T03:00:00Z","type":"response_item","payload":{"type":"function_call"}}
 "#;
-        let snap = parse_rollout_text(Path::new("rollout.jsonl"), text).unwrap();
-        assert_eq!(snap.state, LightState::Idle);
+        assert!(parse_rollout_text(Path::new("rollout.jsonl"), text).is_none());
     }
 
     #[test]
@@ -385,7 +342,6 @@ mod tests {
         let sessions = scan_sessions(dir.path());
         assert_eq!(sessions.len(), 1);
         assert_eq!(sessions[0].state, LightState::Working);
-        assert_eq!(aggregate_sessions(&sessions), LightState::Working);
     }
 
     #[test]
@@ -393,26 +349,31 @@ mod tests {
         let sessions = [SessionSnapshot {
             path: PathBuf::from("a.jsonl"),
             session_id: Some("a".into()),
+            turn_id: None,
+            started_at: None,
             state: LightState::Working,
             updated_at: Utc::now(),
         }];
-        let hook = crate::status::StatusSnapshot::new(
+        let hook = StatusSnapshot::new(
             LightState::Waiting,
             "hook",
             Some("PermissionRequest".into()),
-            None,
+            Some("a".into()),
         );
         assert_eq!(
-            resolve_display_state(Some(&hook), &sessions),
-            LightState::Waiting
+            resolve_display_state(Some(&hook), &[], &sessions, &ProviderResets::new()),
+            DisplayState::WAITING
         );
     }
 
     #[test]
     fn stale_done_becomes_idle() {
-        let mut hook = crate::status::StatusSnapshot::new(LightState::Done, "hook", None, None);
+        let mut hook = StatusSnapshot::new(LightState::Done, "hook", None, None);
         hook.updated_at = Utc::now() - chrono::Duration::seconds(10);
-        assert_eq!(resolve_display_state(Some(&hook), &[]), LightState::Idle);
+        assert_eq!(
+            resolve_display_state(Some(&hook), &[], &[], &ProviderResets::new()),
+            DisplayState::IDLE
+        );
     }
 
     #[test]
@@ -421,20 +382,27 @@ mod tests {
         let sessions = [SessionSnapshot {
             path: PathBuf::from("a.jsonl"),
             session_id: Some("a".into()),
+            turn_id: None,
+            started_at: None,
             state: LightState::Working,
             updated_at: reset_at - chrono::Duration::seconds(1),
         }];
-        let mut hook = crate::status::StatusSnapshot::new(
+        let mut hook = StatusSnapshot::new(
             LightState::Waiting,
             "hook",
             Some("PermissionRequest".into()),
-            None,
+            Some("a".into()),
         );
         hook.updated_at = reset_at - chrono::Duration::seconds(1);
 
         assert_eq!(
-            resolve_display_state_after(Some(&hook), &sessions, Some(reset_at)),
-            LightState::Idle
+            resolve_display_state(
+                Some(&hook),
+                &[],
+                &sessions,
+                &ProviderResets::from([(Provider::Codex, reset_at)])
+            ),
+            DisplayState::IDLE
         );
     }
 
@@ -444,13 +412,20 @@ mod tests {
         let sessions = [SessionSnapshot {
             path: PathBuf::from("a.jsonl"),
             session_id: Some("a".into()),
+            turn_id: None,
+            started_at: None,
             state: LightState::Working,
             updated_at: reset_at + chrono::Duration::seconds(1),
         }];
 
         assert_eq!(
-            resolve_display_state_after(None, &sessions, Some(reset_at)),
-            LightState::Working
+            resolve_display_state(
+                None,
+                &[],
+                &sessions,
+                &ProviderResets::from([(Provider::Codex, reset_at)])
+            ),
+            DisplayState::WORKING
         );
     }
 
@@ -459,12 +434,17 @@ mod tests {
         let sessions = [SessionSnapshot {
             path: PathBuf::from("a.jsonl"),
             session_id: Some("a".into()),
+            turn_id: None,
+            started_at: None,
             state: LightState::Working,
             updated_at: Utc::now()
                 - chrono::Duration::from_std(WORKING_IDLE_AFTER).unwrap()
                 - chrono::Duration::seconds(1),
         }];
 
-        assert_eq!(resolve_display_state(None, &sessions), LightState::Idle);
+        assert_eq!(
+            resolve_display_state(None, &[], &sessions, &ProviderResets::new()),
+            DisplayState::IDLE
+        );
     }
 }

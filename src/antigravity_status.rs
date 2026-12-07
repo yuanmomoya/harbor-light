@@ -178,6 +178,7 @@ mod tests {
             activity_id: id.to_owned(),
             conversation_id: Some(id.to_owned()),
             generation_id: None,
+            pending_approvals: Vec::new(),
             workspace_roots: Vec::new(),
             state: LightState::Working,
             updated_at: Utc::now(),

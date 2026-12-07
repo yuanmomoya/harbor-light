@@ -113,7 +113,8 @@ impl LightState {
         }
     }
 
-    pub fn priority(self) -> u8 {
+    #[cfg(test)]
+    fn priority(self) -> u8 {
         self as u8
     }
 }

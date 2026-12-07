@@ -56,7 +56,7 @@ Codex rollout JSONL（兜底）────────────────�
 | 没有活动，至少一个 Done 尚未超时 | 🟢 绿灯弹出（约 3 秒后回空闲） |
 | 全部 Idle / Done 已超时 | ⚪ 三灯低亮 |
 
-只要仍有 Waiting 或 Working，已完成的绿灯就不参与组合。同一 Codex 会话可能同时出现在 Hook、旧状态文件 `~/.codex-status.json` 和 rollout JSONL 中，聚合前会按 Provider + 会话 ID 去重：**Hook 优先**，因此同一审批会话的 rollout `working` 兜底不会错误点亮黄灯。
+只要仍有 Waiting 或 Working，已完成的绿灯就不参与组合。同一 Codex 会话可能同时出现在 Hook、旧状态文件 `~/.codex-status.json` 和 rollout JSONL 中。Harbor Light 按会话和轮次核对事件：同一轮审批时保留红灯，终止记录清除该轮的旧状态。绿灯超时后，旧工作记录也不会重新点亮黄灯。
 
 App 在 macOS 用 FSEvents 监听活动文件和 Codex sessions，并每约 2 秒做一次兜底扫描。Windows 约每秒轮询一次进程、活动文件和 rollout。Antigravity 的实时审批状态随扫描更新。某个软件退出时，只清理该软件的活动。连续 30 分钟没有新事件的活动会自动回到空闲，仍在等待审批的 Antigravity 会话继续显示红灯。
 
@@ -243,6 +243,7 @@ macOS 编辑 `~/.codex/hooks.json`，Windows 编辑 `%USERPROFILE%\.codex\hooks.
     "PreToolUse": [{ "hooks": [{ "type": "command", "command": "/绝对路径/harbor-light hook --provider codex", "timeout": 3 }] }],
     "PostToolUse": [{ "hooks": [{ "type": "command", "command": "/绝对路径/harbor-light hook --provider codex", "timeout": 3 }] }],
     "Stop": [{ "hooks": [{ "type": "command", "command": "/绝对路径/harbor-light hook --provider codex", "timeout": 3 }] }],
+    "Interrupt": [{ "hooks": [{ "type": "command", "command": "/绝对路径/harbor-light hook --provider codex", "timeout": 3 }] }],
     "PermissionRequest": [{ "hooks": [{ "type": "command", "command": "/绝对路径/harbor-light hook --provider codex", "timeout": 3 }] }],
     "SessionEnd": [{ "hooks": [{ "type": "command", "command": "/绝对路径/harbor-light hook --provider codex", "timeout": 3 }] }]
   }
@@ -286,9 +287,12 @@ Windows 的 `~` 对应 `%USERPROFILE%`。可通过 Harbor Light 菜单重新安�
 
 | Codex 事件 | 状态灯 |
 | --- | --- |
-| `SessionStart` / `UserPromptSubmit` / `PreToolUse` / `PostToolUse` | 🟡 working |
+| `SessionStart` | 打开会话，灯态保持 |
+| `UserPromptSubmit` | 🟡 working |
+| `PreToolUse` / `PostToolUse` | 更新当前轮，仍有审批未处理时保持红灯 |
 | `PermissionRequest` | 🔴 waiting |
-| `Stop` / `SessionEnd` | 🟢 done（约 3 秒后回空闲） |
+| `Stop` | 🟢 done（约 3 秒后回空闲） |
+| `Interrupt` / `SessionEnd` | ⚪ idle |
 
 | Cursor 事件 | 状态灯 |
 | --- | --- |
@@ -306,7 +310,7 @@ Cursor 官方仍未提供独立的 `PermissionRequest` 或 Plan 审批事件，�
 
 ### 兜底与边界
 
-Codex 除 Hook 外还会扫描 `~/.codex/sessions/**/rollout-*.jsonl`，识别 `exec_approval_request`、`apply_patch_approval_request`、`request_permissions`、`request_user_input`、`elicitation_request` 等审批事件，以及 `task_complete` / `turn_aborted`。即使 Hook 尚未信任、漏触发或仍是旧安装，审批态也能作为兜底点亮红灯；手动停止尚未完成的回答时，会短暂显示绿灯后回到空闲，不会一直停在黄灯。
+Codex 也会扫描 `~/.codex/sessions/**/rollout-*.jsonl`。日志中的 `task_complete` 补充识别完成；`turn_aborted` 补充识别手动停止，并让该轮回到空闲。部分 Codex 版本也会在日志里写入显式审批事件，Harbor Light 会将这些事件用于兜底。
 
 直接退出、强制退出或软件崩溃时：
 

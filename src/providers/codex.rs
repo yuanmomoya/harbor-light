@@ -4,7 +4,7 @@ use serde_json::Value;
 
 use crate::status::LightState;
 
-use super::{activity_id, HookAction, HookProvider, NormalizedActivity, Provider};
+use super::{activity_id, ApprovalUpdate, HookAction, HookProvider, NormalizedActivity, Provider};
 
 pub const CODEX: CodexProvider = CodexProvider;
 
@@ -14,6 +14,7 @@ pub const HOOK_EVENTS: &[&str] = &[
     "PreToolUse",
     "PostToolUse",
     "Stop",
+    "Interrupt",
     "PermissionRequest",
     "SessionEnd",
 ];
@@ -26,8 +27,25 @@ struct CodexHookPayload {
     hook_event_name: Option<String>,
     #[serde(default)]
     session_id: Option<String>,
-    #[serde(default)]
+    turn_id: Option<String>,
     cwd: Option<String>,
+    tool_name: Option<String>,
+    tool_input: Option<Value>,
+}
+
+impl CodexHookPayload {
+    fn approval_key(&self) -> Option<String> {
+        let name = self.tool_name.as_deref()?;
+        let input = self.tool_input.as_ref()?;
+        // Shell 和补丁事件的描述字段可能不同。用工具名和实际命令匹配，只保存输入摘要。
+        let identity = if matches!(name, "Bash" | "apply_patch") {
+            input.get("command").unwrap_or(input)
+        } else {
+            input
+        };
+        let encoded = serde_json::to_vec(&(name, identity)).ok()?;
+        Some(format!("{:016x}", crate::activity::fnv1a64(&encoded)))
+    }
 }
 
 impl HookProvider for CodexProvider {
@@ -37,21 +55,26 @@ impl HookProvider for CodexProvider {
 
     fn normalize(&self, payload: Value) -> Result<HookAction> {
         let payload: CodexHookPayload = serde_json::from_value(payload)?;
-        let Some(event) = payload.hook_event_name else {
+        let Some(event) = payload.hook_event_name.as_deref() else {
             return Ok(HookAction::Ignore {
                 event: None,
                 reason: "missing hook_event_name",
             });
         };
-        let state = match event.as_str() {
-            "SessionStart" | "UserPromptSubmit" | "PreToolUse" | "PostToolUse" => {
-                LightState::Working
-            }
+        let state = match event {
+            "UserPromptSubmit" | "PreToolUse" | "PostToolUse" => LightState::Working,
             "PermissionRequest" => LightState::Waiting,
-            "Stop" | "SessionEnd" => LightState::Done,
+            "Stop" => LightState::Done,
+            "Interrupt" | "SessionEnd" => LightState::Idle,
+            "SessionStart" => {
+                return Ok(HookAction::Ignore {
+                    event: Some(event.into()),
+                    reason: "opening a session does not start a turn",
+                });
+            }
             _ => {
                 return Ok(HookAction::Ignore {
-                    event: Some(event),
+                    event: Some(event.into()),
                     reason: "unsupported Codex event",
                 })
             }
@@ -63,20 +86,37 @@ impl HookProvider for CodexProvider {
             payload.cwd.as_deref(),
         ) else {
             return Ok(HookAction::Ignore {
-                event: Some(event),
+                event: Some(event.into()),
                 reason: "missing session_id and cwd",
             });
         };
 
-        Ok(HookAction::Upsert(NormalizedActivity {
+        let approval = match event {
+            "PermissionRequest" => Some(ApprovalUpdate::Requested(payload.approval_key())),
+            "PostToolUse" => Some(ApprovalUpdate::ToolCompleted(payload.approval_key())),
+            _ => None,
+        };
+        // 提交时重建本轮状态。工具和停止事件只更新当前轮，避免迟到事件重亮灯。
+        let starts_turn = event == "UserPromptSubmit";
+        let preserve_waiting = event == "PreToolUse";
+        let activity = NormalizedActivity {
             provider: self.provider(),
             activity_id,
             conversation_id: payload.session_id,
-            generation_id: None,
+            generation_id: payload.turn_id.filter(|id| !id.trim().is_empty()),
             workspace_roots: payload.cwd.into_iter().collect(),
             state,
-            event,
-        }))
+            event: event.into(),
+        };
+        Ok(if starts_turn {
+            HookAction::Upsert(activity)
+        } else {
+            HookAction::UpdateActive {
+                activity,
+                preserve_waiting,
+                approval,
+            }
+        })
     }
 }
 
@@ -93,8 +133,8 @@ mod tests {
                 "cwd": "/tmp/project"
             }))
             .unwrap();
-        let HookAction::Upsert(activity) = action else {
-            panic!("expected upsert");
+        let HookAction::UpdateActive { activity, .. } = action else {
+            panic!("expected turn update");
         };
         assert_eq!(activity.provider, Provider::Codex);
         assert_eq!(activity.activity_id, "s1");
@@ -110,8 +150,8 @@ mod tests {
                 "cwd": "/tmp/project"
             }))
             .unwrap();
-        let HookAction::Upsert(activity) = action else {
-            panic!("expected upsert");
+        let HookAction::UpdateActive { activity, .. } = action else {
+            panic!("expected turn update");
         };
         assert_eq!(activity.state, LightState::Working);
     }

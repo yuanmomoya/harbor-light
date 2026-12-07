@@ -137,6 +137,7 @@ fn salvage_hook_payload(raw: &str) -> Option<serde_json::Value> {
     for key in [
         "conversation_id",
         "session_id",
+        "turn_id",
         "generation_id",
         "status",
         "cwd",
@@ -251,6 +252,47 @@ mod tests {
         assert_eq!(activities[0].state, LightState::Waiting);
         let legacy = read_current(&paths).unwrap().unwrap();
         assert_eq!(legacy.state, LightState::Waiting);
+    }
+
+    #[test]
+    fn codex_keeps_waiting_for_the_requested_tools_and_ignores_late_hooks() {
+        let (_dir, paths) = paths_in_tmp();
+        let send = |event, turn, command, description| {
+            let payload = serde_json::json!({
+                "hook_event_name": event,
+                "session_id": "session",
+                "turn_id": turn,
+                "tool_name": "Bash",
+                "tool_input": {"command": command, "description": description}
+            });
+            run(&paths, Provider::Codex, Cursor::new(payload.to_string())).unwrap();
+        };
+        let state = || {
+            read_activities(&paths)
+                .unwrap()
+                .first()
+                .map(|activity| activity.state)
+        };
+        send("SessionStart", "first", "", "");
+        assert_eq!(state(), None);
+        send("UserPromptSubmit", "first", "", "");
+        send("PermissionRequest", "first", "first tool", "reason");
+        send("PermissionRequest", "first", "second tool", "reason");
+        send("PreToolUse", "first", "other tool", "");
+        send("PostToolUse", "first", "other tool", "");
+        assert_eq!(state(), Some(LightState::Waiting));
+        send("PostToolUse", "first", "first tool", "");
+        assert_eq!(state(), Some(LightState::Waiting));
+        send("PostToolUse", "first", "second tool", "");
+        assert_eq!(state(), Some(LightState::Working));
+        send("Interrupt", "first", "", "");
+        send("PostToolUse", "first", "second tool", "");
+        assert_eq!(state(), Some(LightState::Idle));
+        send("UserPromptSubmit", "second", "", "");
+        send("Interrupt", "first", "", "");
+        assert_eq!(state(), Some(LightState::Working));
+        send("Stop", "second", "", "");
+        assert_eq!(state(), Some(LightState::Done));
     }
 
     #[test]
